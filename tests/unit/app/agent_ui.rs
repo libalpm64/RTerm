@@ -2256,14 +2256,17 @@ fn sftp_only_authenticates_without_shell_and_transfers_files() {
             .unwrap()
             .is_ok()
     );
-    pump(&mut app, &|_| {
-        files
-            .lock()
-            .unwrap()
-            .get("/incoming/tree/data.txt")
-            .is_some_and(|data| data == b"tree fixture")
+    // The file can arrive before the empty directory, depending on read_dir order.
+    pump(&mut app, &|app| {
+        app.transfers
+            .values()
+            .any(|row| row.text == "Transferred tree")
     });
-    assert!(files.lock().unwrap().contains_key("/incoming/tree/empty/"));
+    {
+        let remote = files.lock().unwrap();
+        assert_eq!(remote["/incoming/tree/data.txt"], b"tree fixture");
+        assert!(remote.contains_key("/incoming/tree/empty/"));
+    }
     let download = temp.path().join("download.txt");
     let request = app.backend.request(Command::Sftp {
         id,
