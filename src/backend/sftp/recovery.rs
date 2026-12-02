@@ -5,6 +5,94 @@ use tokio::sync::Mutex;
 
 pub(super) const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 const SAMPLE_BYTES: u64 = 32 * 1024;
+const MAX_RECOVERY_RECORD: u64 = 64 * 1024;
+
+pub(super) fn open_staging(
+    path: &Path,
+    read: bool,
+    write: bool,
+    create_new: bool,
+    truncate: bool,
+) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(read).write(write);
+    if create_new {
+        options.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        if !path
+            .parent()
+            .is_some_and(crate::storage::unix_directory_is_private)
+        {
+            return Err("Download staging directory is writable by another user".into());
+        }
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = options.open(path).map_err(to_error)?;
+        let metadata = file.metadata().map_err(to_error)?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+        {
+            return Err("Download staging path is not a private regular file".into());
+        }
+        if metadata.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(to_error)?;
+        }
+        if truncate {
+            file.set_len(0).map_err(to_error)?;
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // Open the reparse point itself, never its target. Deny delete sharing
+        // while range workers hold the file so its path cannot be swapped.
+        options.custom_flags(0x00200000).share_mode(3);
+        let file = options.open(path).map_err(to_error)?;
+        let metadata = file.metadata().map_err(to_error)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if !metadata.is_file()
+            || metadata.file_attributes() & 0x400 != 0
+            || info.nNumberOfLinks != 1
+            || !crate::storage::windows_file_is_not_shared_writable(&file)
+            || !path
+                .parent()
+                .is_some_and(crate::storage::windows_directory_is_not_shared_writable)
+        {
+            return Err("Download staging path is not a private regular file".into());
+        }
+        if truncate {
+            file.set_len(0).map_err(to_error)?;
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = options.open(path).map_err(to_error)?;
+        if !file.metadata().map_err(to_error)?.is_file() {
+            return Err("Download staging path is not a regular file".into());
+        }
+        if truncate {
+            file.set_len(0).map_err(to_error)?;
+        }
+        Ok(file)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Version {
@@ -64,11 +152,26 @@ fn transfer_name(peer: &str, remote: &str, local: &Path) -> String {
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
-    match std::fs::read(path) {
-        Ok(data) => serde_json::from_slice(&data).map(Some).map_err(to_error),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
+    use std::io::Read;
+
+    let mut file = match open_staging(path, true, false, false, false) {
+        Ok(file) => file,
+        Err(error) => match std::fs::symlink_metadata(path) {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err(error),
+        },
+    };
+    if file.metadata().map_err(to_error)?.len() > MAX_RECOVERY_RECORD {
+        return Err("Transfer recovery record exceeds 64 KiB".into());
     }
+    let mut data = Vec::new();
+    std::io::Read::take(&mut file, MAX_RECOVERY_RECORD + 1)
+        .read_to_end(&mut data)
+        .map_err(to_error)?;
+    if data.len() as u64 > MAX_RECOVERY_RECORD {
+        return Err("Transfer recovery record exceeds 64 KiB".into());
+    }
+    serde_json::from_slice(&data).map(Some).map_err(to_error)
 }
 
 fn write(path: &Path, value: &impl Serialize) -> Result<(), String> {
@@ -77,13 +180,15 @@ fn write(path: &Path, value: &impl Serialize) -> Result<(), String> {
 }
 
 fn lock(path: &Path) -> Result<std::fs::File, String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(to_error)?;
+    let file = match open_staging(path, true, true, false, false) {
+        Ok(file) => file,
+        Err(error) => match std::fs::symlink_metadata(path) {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                open_staging(path, true, true, true, false)?
+            }
+            _ => return Err(error),
+        },
+    };
     file.try_lock()
         .map_err(|error| format!("Could not lock transfer: {error}"))?;
     Ok(file)
@@ -97,6 +202,7 @@ struct DownloadState {
 }
 
 pub(super) struct Download {
+    local: PathBuf,
     pub(super) part: PathBuf,
     journal: PathBuf,
     state: Mutex<DownloadState>,
@@ -116,10 +222,29 @@ impl Download {
         if version.size != size {
             return Err("The remote file changed before download started".into());
         }
-        let parent = local.parent().ok_or("Missing download directory")?;
-        let local = std::fs::canonicalize(parent)
-            .map_err(to_error)?
-            .join(local.file_name().ok_or("Missing download name")?);
+        let selected_parent = local.parent().ok_or("Missing download directory")?;
+        #[cfg(unix)]
+        if !crate::storage::unix_directory_is_private(selected_parent) {
+            return Err(
+                "Download directory is not protected against replacement by another user".into(),
+            );
+        }
+        #[cfg(windows)]
+        if !crate::storage::windows_directory_is_not_shared_writable(selected_parent) {
+            return Err("Download directory is writable by another Windows account".into());
+        }
+        let parent = std::fs::canonicalize(selected_parent).map_err(to_error)?;
+        #[cfg(unix)]
+        if !crate::storage::unix_directory_is_private(&parent) {
+            return Err(
+                "Download directory is not protected against replacement by another user".into(),
+            );
+        }
+        #[cfg(windows)]
+        if !crate::storage::windows_directory_is_not_shared_writable(&parent) {
+            return Err("Download directory is writable by another Windows account".into());
+        }
+        let local = parent.join(local.file_name().ok_or("Missing download name")?);
         let stem = format!(".rterm-download-{}", transfer_name(peer, remote, &local));
         let part = parent.join(format!("{stem}.part"));
         let journal = parent.join(format!("{stem}.json"));
@@ -157,17 +282,10 @@ impl Download {
             };
             write(&journal, &state)?;
             let file = if staging.is_some() {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&part)
+                open_staging(&part, false, true, false, true)
             } else {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&part)
-            }
-            .map_err(to_error)?;
+                open_staging(&part, false, true, true, false)
+            }?;
             file.set_len(state.version.size).map_err(to_error)?;
             state
         };
@@ -175,6 +293,7 @@ impl Download {
         let offsets = state.offsets.clone();
         Ok((
             Self {
+                local,
                 part,
                 journal,
                 state: Mutex::new(state),
@@ -191,12 +310,7 @@ impl Download {
         write(&self.journal, &*state)
     }
 
-    pub(super) async fn publish(
-        &self,
-        sftp: &SftpSession,
-        remote: &str,
-        local: &Path,
-    ) -> Result<(), String> {
+    pub(super) async fn publish(&self, sftp: &SftpSession, remote: &str) -> Result<(), String> {
         let version = remote_version(sftp, remote).await?;
         let state = self.state.lock().await;
         if state.version != version {
@@ -215,9 +329,33 @@ impl Download {
                 "Download checkpoints are incomplete. Repeat the download to resume.".into(),
             );
         }
-        std::fs::rename(&self.part, local).map_err(to_error)?;
+        // Re-open the final staging path without following links immediately
+        // before publication; workers may have closed their handles already.
+        drop(open_staging(&self.part, false, true, false, false)?);
+        // Persist with no-clobber semantics so a remote filename cannot
+        // silently replace an existing local file. Retain the resumable part
+        // when publication fails.
+        if let Err(error) = tempfile::TempPath::try_from_path(&self.part)
+            .map_err(to_error)?
+            .persist_noclobber(&self.local)
+        {
+            let tempfile::PathPersistError { error, mut path } = error;
+            path.disable_cleanup(true);
+            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                "Download destination already exists; choose another folder or remove it first"
+                    .into()
+            } else {
+                to_error(error)
+            });
+        }
         let _ = std::fs::remove_file(&self.journal);
         Ok(())
+    }
+
+    pub(super) fn set_times(&self, times: std::fs::FileTimes) -> Result<(), String> {
+        open_staging(&self.part, false, true, false, false)?
+            .set_times(times)
+            .map_err(to_error)
     }
 }
 
@@ -241,7 +379,7 @@ async fn verified_ranges(
     state: &DownloadState,
 ) -> Result<bool, String> {
     let mut source = sftp.open(remote).await.map_err(to_error)?;
-    let mut staged = tokio::fs::File::open(part).await.map_err(to_error)?;
+    let mut staged = tokio::fs::File::from_std(open_staging(part, true, true, false, false)?);
     for (&(start, _), &offset) in state.ranges.iter().zip(&state.offsets) {
         if !matches_edges(&mut source, &mut staged, start, offset).await? {
             return Ok(false);
@@ -317,9 +455,10 @@ pub(super) async fn upload(
     local: &Path,
     remote: &str,
     peer: &str,
+    status: Option<(&Events, &str)>,
 ) -> Result<(), String> {
     let records = crate::storage::get_config_dir().join("transfers");
-    upload_with_records(sftp, local, remote, peer, &records).await
+    upload_with_records(sftp, local, remote, peer, &records, status).await
 }
 
 async fn upload_with_records(
@@ -328,17 +467,20 @@ async fn upload_with_records(
     remote: &str,
     peer: &str,
     records: &Path,
+    status: Option<(&Events, &str)>,
 ) -> Result<(), String> {
     let (directory, _) = remote
         .rsplit_once('/')
         .ok_or("Missing remote upload directory")?;
     let directory = if directory.is_empty() { "/" } else { directory };
+    let mut input = open_interactive_source(local).await?;
     let local = std::fs::canonicalize(local).map_err(to_error)?;
-    std::fs::create_dir_all(records).map_err(to_error)?;
+    if !crate::storage::ensure_private_config_dir(records) {
+        return Err("Unsafe transfer recovery directory".into());
+    }
     let name = transfer_name(peer, remote, &local);
     let journal = records.join(format!("{name}.json"));
     let _lock = lock(&records.join(format!("{name}.lock")))?;
-    let mut input = tokio::fs::File::open(&local).await.map_err(to_error)?;
     let size = input.metadata().await.map_err(to_error)?.len();
     let hash = hash_file(&mut input).await?;
     let previous = read::<UploadState>(&journal)?;
@@ -399,20 +541,32 @@ async fn upload_with_records(
         .seek(SeekFrom::Start(state.position))
         .await
         .map_err(to_error)?;
+    let mut meter = UploadMeter::new(
+        status,
+        format!("Uploading {}", file_label(&local)),
+        size,
+        state.position,
+    );
+    let mut buffer = vec![0; 128 * 1024];
     while state.position < size {
-        let mut chunk = (&mut input).take((size - state.position).min(CHECKPOINT_BYTES));
-        let expected = chunk.limit();
-        let written = tokio::io::copy(&mut chunk, &mut output)
-            .await
-            .map_err(to_error)?;
-        if written != expected {
-            return Err("The local file changed during upload".into());
+        let end = state.position.saturating_add(CHECKPOINT_BYTES).min(size);
+        let mut offset = state.position;
+        while offset < end {
+            let limit = (end - offset).min(buffer.len() as u64) as usize;
+            let n = input.read(&mut buffer[..limit]).await.map_err(to_error)?;
+            if n == 0 {
+                return Err("The local file changed during upload".into());
+            }
+            output.write_all(&buffer[..n]).await.map_err(to_error)?;
+            offset += n as u64;
+            meter.report(offset, false).await;
         }
         output.flush().await.map_err(to_error)?;
-        state.position += written;
+        state.position = offset;
         write(&journal, &state)?;
     }
     output.shutdown().await.map_err(to_error)?;
+    meter.report(state.position, true).await;
     if hash_file(&mut input).await? != state.hash {
         return Err(
             "The local file changed during upload. Retry to upload the current version.".into(),
@@ -426,272 +580,5 @@ async fn upload_with_records(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use russh_sftp::{
-        protocol::{Attrs, Data, FileAttributes, Handle, Status, StatusCode},
-        server,
-    };
-    use std::sync::Mutex as StdMutex;
-
-    #[derive(Default)]
-    struct Files {
-        data: HashMap<String, Vec<u8>>,
-        reads: Vec<(u64, u32)>,
-        writes: Vec<u64>,
-        fail_writes: bool,
-    }
-
-    struct Fixture(Arc<StdMutex<Files>>);
-
-    fn ok(id: u32) -> Status {
-        Status {
-            id,
-            status_code: StatusCode::Ok,
-            error_message: String::new(),
-            language_tag: String::new(),
-        }
-    }
-
-    impl server::Handler for Fixture {
-        type Error = StatusCode;
-
-        fn unimplemented(&self) -> Self::Error {
-            StatusCode::OpUnsupported
-        }
-
-        async fn open(
-            &mut self,
-            id: u32,
-            path: String,
-            flags: OpenFlags,
-            _: FileAttributes,
-        ) -> Result<Handle, Self::Error> {
-            let mut files = self.0.lock().unwrap();
-            if flags.contains(OpenFlags::CREATE) {
-                if files.data.contains_key(&path) && flags.contains(OpenFlags::EXCLUDE) {
-                    return Err(StatusCode::Failure);
-                }
-                files.data.entry(path.clone()).or_default();
-            }
-            if !files.data.contains_key(&path) {
-                return Err(StatusCode::NoSuchFile);
-            }
-            Ok(Handle { id, handle: path })
-        }
-
-        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-            let files = self.0.lock().unwrap();
-            let mut attrs = FileAttributes::empty();
-            attrs.size = Some(files.data.get(&path).ok_or(StatusCode::NoSuchFile)?.len() as u64);
-            attrs.mtime = Some(120);
-            attrs.atime = Some(121);
-            attrs.set_regular(true);
-            Ok(Attrs { id, attrs })
-        }
-
-        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-            self.stat(id, path).await
-        }
-
-        async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-            self.stat(id, handle).await
-        }
-
-        async fn read(
-            &mut self,
-            id: u32,
-            path: String,
-            offset: u64,
-            len: u32,
-        ) -> Result<Data, Self::Error> {
-            let mut files = self.0.lock().unwrap();
-            files.reads.push((offset, len));
-            let data = files.data.get(&path).ok_or(StatusCode::NoSuchFile)?;
-            let offset = offset as usize;
-            if offset >= data.len() {
-                return Err(StatusCode::Eof);
-            }
-            Ok(Data {
-                id,
-                data: data[offset..(offset + len as usize).min(data.len())].to_vec(),
-            })
-        }
-
-        async fn write(
-            &mut self,
-            id: u32,
-            path: String,
-            offset: u64,
-            data: Vec<u8>,
-        ) -> Result<Status, Self::Error> {
-            let mut files = self.0.lock().unwrap();
-            if files.fail_writes && offset >= CHECKPOINT_BYTES {
-                return Err(StatusCode::Failure);
-            }
-            files.writes.push(offset);
-            let target = files.data.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
-            let offset = offset as usize;
-            let end = offset + data.len();
-            if end > target.len() {
-                target.resize(end, 0);
-            }
-            target[offset..end].copy_from_slice(&data);
-            Ok(ok(id))
-        }
-
-        async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
-            Ok(ok(id))
-        }
-
-        async fn rename(
-            &mut self,
-            id: u32,
-            old: String,
-            new: String,
-        ) -> Result<Status, Self::Error> {
-            let mut files = self.0.lock().unwrap();
-            if files.data.contains_key(&new) {
-                return Err(StatusCode::Failure);
-            }
-            let data = files.data.remove(&old).ok_or(StatusCode::NoSuchFile)?;
-            files.data.insert(new, data);
-            Ok(ok(id))
-        }
-
-        async fn remove(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
-            self.0
-                .lock()
-                .unwrap()
-                .data
-                .remove(&path)
-                .ok_or(StatusCode::NoSuchFile)?;
-            Ok(ok(id))
-        }
-    }
-
-    async fn session(files: Arc<StdMutex<Files>>) -> Arc<SftpSession> {
-        let (client, stream) = tokio::io::duplex(1024 * 1024);
-        server::run(stream, Fixture(files)).await;
-        Arc::new(SftpSession::new(client).await.unwrap())
-    }
-
-    #[tokio::test]
-    async fn downloads_use_recorded_ranges_and_discard_changed_sources() {
-        let files = Arc::new(StdMutex::new(Files::default()));
-        let data: Vec<_> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
-        let remote = "/source";
-        files
-            .lock()
-            .unwrap()
-            .data
-            .insert(remote.into(), data.clone());
-        let temp = tempfile::tempdir().unwrap();
-        let local = temp.path().join("download");
-        let first = session(files.clone()).await;
-        let (download, ranges, _) =
-            Download::open(&first, remote, &local, "peer", 3, data.len() as u64)
-                .await
-                .unwrap();
-        let complete = ranges[0].1;
-        let mut staging = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&download.part)
-            .await
-            .unwrap();
-        staging.write_all(&data[..complete as usize]).await.unwrap();
-        staging.sync_data().await.unwrap();
-        download.checkpoint(0, complete).await.unwrap();
-        drop(staging);
-        drop(download);
-        drop(first);
-        files.lock().unwrap().reads.clear();
-
-        let second = session(files.clone()).await;
-        let options = DownloadOptions {
-            parallel: 2,
-            max_bytes_per_second: 0,
-            timestamps: false,
-        };
-        download_file(second.clone(), remote, &local, options, None, Some("peer"))
-            .await
-            .unwrap();
-        let downloaded = std::fs::read(&local).unwrap();
-        assert_eq!(downloaded.len(), data.len());
-        if let Some(at) = downloaded
-            .iter()
-            .zip(&data)
-            .position(|(got, wanted)| got != wanted)
-        {
-            let reads = &files.lock().unwrap().reads;
-            panic!(
-                "download mismatch at {at}: {} != {}, resumed range reads {reads:?}",
-                downloaded[at], data[at]
-            );
-        }
-        assert!(
-            files
-                .lock()
-                .unwrap()
-                .reads
-                .iter()
-                .all(|&(offset, _)| !(64 * 1024..complete - SAMPLE_BYTES).contains(&offset))
-        );
-        let replacement = temp.path().join("replacement");
-        let (download, _, _) =
-            Download::open(&second, remote, &replacement, "peer", 2, data.len() as u64)
-                .await
-                .unwrap();
-        download.checkpoint(0, 4096).await.unwrap();
-        drop(download);
-        files.lock().unwrap().data.get_mut(remote).unwrap()[0] ^= 1;
-        let (_, _, offsets) =
-            Download::open(&second, remote, &replacement, "peer", 2, data.len() as u64)
-                .await
-                .unwrap();
-        assert_eq!(offsets[0], 0);
-    }
-
-    #[tokio::test]
-    async fn uploads_resume_after_the_last_saved_offset() {
-        let files = Arc::new(StdMutex::new(Files {
-            fail_writes: true,
-            ..Default::default()
-        }));
-        let temp = tempfile::tempdir().unwrap();
-        let local = temp.path().join("upload");
-        let records = temp.path().join("records");
-        let data: Vec<_> = (0..CHECKPOINT_BYTES + 10_000)
-            .map(|i| (i % 251) as u8)
-            .collect();
-        std::fs::write(&local, &data).unwrap();
-        let first = session(files.clone()).await;
-        assert!(
-            upload_with_records(&first, &local, "/target", "peer", &records)
-                .await
-                .is_err()
-        );
-        drop(first);
-        {
-            let mut files = files.lock().unwrap();
-            assert!(!files.data.contains_key("/target"));
-            files.fail_writes = false;
-            files.writes.clear();
-        }
-        let second = session(files.clone()).await;
-        upload_with_records(&second, &local, "/target", "peer", &records)
-            .await
-            .unwrap();
-        let files = files.lock().unwrap();
-        assert_eq!(files.writes.iter().min(), Some(&CHECKPOINT_BYTES));
-        let uploaded = &files.data["/target"];
-        assert_eq!(uploaded.len(), data.len());
-        assert_eq!(
-            uploaded
-                .iter()
-                .zip(&data)
-                .position(|(got, wanted)| got != wanted),
-            None
-        );
-    }
-}
+#[path = "../../../tests/unit/backend/sftp/recovery.rs"]
+mod tests;

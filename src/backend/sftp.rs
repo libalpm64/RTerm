@@ -9,6 +9,11 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+const MAX_DIRECTORY_ENTRIES: usize = 100_000;
+const MAX_ACTIVE_TRANSFERS: usize = 8;
+const MAX_OUTSTANDING_TRANSFERS: usize = 256;
+const MAX_ENTRY_NAME_BYTES: usize = 4096;
+
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use tokio::{
@@ -19,7 +24,9 @@ use tokio::{
 
 use super::{BackendEvent, BackendResult, Events, Reply, connection::SshHandler};
 
+mod conflicts;
 mod recovery;
+pub(crate) use conflicts::{ConflictBatch, ConflictChoice, ConflictPrompt};
 
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -32,6 +39,10 @@ pub(crate) struct Entry {
 
 pub(crate) enum RemoteAction {
     List(String),
+    CreateFolder {
+        directory: String,
+        name: String,
+    },
     Rename {
         from: String,
         to: String,
@@ -44,6 +55,12 @@ pub(crate) enum RemoteAction {
         local: PathBuf,
         remote: String,
         resume: Option<String>,
+        batch: ConflictBatch,
+    },
+    UploadTree {
+        local: PathBuf,
+        remote: String,
+        batch: ConflictBatch,
     },
     Download {
         remote: String,
@@ -51,6 +68,7 @@ pub(crate) enum RemoteAction {
         directory: bool,
         options: DownloadOptions,
         resume: Option<String>,
+        batch: ConflictBatch,
     },
 }
 
@@ -64,6 +82,7 @@ pub(crate) struct DownloadOptions {
 pub(super) struct Service {
     sessions: HashMap<u32, SessionWorker>,
     transfer_slots: Arc<Semaphore>,
+    outstanding_transfers: Arc<Semaphore>,
 }
 
 struct SessionWorker {
@@ -80,13 +99,15 @@ impl Drop for SessionWorker {
 struct SessionService {
     session: Option<Arc<SftpSession>>,
     transfer_slots: Arc<Semaphore>,
+    outstanding_transfers: Arc<Semaphore>,
 }
 
 impl Default for Service {
     fn default() -> Self {
         Self {
             sessions: HashMap::new(),
-            transfer_slots: Arc::new(Semaphore::new(8)),
+            transfer_slots: Arc::new(Semaphore::new(MAX_ACTIVE_TRANSFERS)),
+            outstanding_transfers: Arc::new(Semaphore::new(MAX_OUTSTANDING_TRANSFERS)),
         }
     }
 }
@@ -115,6 +136,7 @@ impl Service {
             let mut service = SessionService {
                 session: None,
                 transfer_slots: self.transfer_slots.clone(),
+                outstanding_transfers: self.outstanding_transfers.clone(),
             };
             let task = tokio::spawn(async move {
                 while let Some((action, reply)) = receiver.recv().await {
@@ -167,24 +189,52 @@ impl SessionService {
         match action {
             RemoteAction::List(path) => {
                 let (path, files) = list_directory(&sftp, &path).await?;
-                let entries = files
-                    .map(|file| Entry {
-                        name: file.file_name(),
+                let mut entries = Vec::new();
+                for file in files {
+                    if entries.len() == MAX_DIRECTORY_ENTRIES {
+                        return Err(format!(
+                            "Remote directory exceeds {MAX_DIRECTORY_ENTRIES} entries"
+                        ));
+                    }
+                    let name = file.file_name();
+                    if name.len() > MAX_ENTRY_NAME_BYTES {
+                        return Err("Remote filename exceeds 4096 bytes".into());
+                    }
+                    let metadata = file.metadata();
+                    entries.push(Entry {
+                        name,
                         directory: file.file_type().is_dir(),
-                        size: file.metadata().len(),
-                        permissions: file.metadata().permissions.map(|mode| mode & 0o777),
-                        modified: file
-                            .metadata()
+                        size: metadata.len(),
+                        permissions: metadata.permissions.map(|mode| mode & 0o777),
+                        modified: metadata
                             .mtime
                             .and_then(|seconds| {
                                 chrono::DateTime::from_timestamp(i64::from(seconds), 0)
                             })
                             .map(|time| time.with_timezone(&chrono::Local)),
-                    })
-                    .collect();
+                    });
+                }
                 Ok(Reply::Files { path, entries })
             }
+            RemoteAction::CreateFolder { directory, name } => {
+                if !directory.starts_with('/') {
+                    return Err("Choose an absolute SFTP directory".into());
+                }
+                if name.trim().is_empty() {
+                    return Err("Enter a folder name".into());
+                }
+                let path = join_remote(&directory, safe_name(&name)?);
+                // MKDIR is exclusive: an existing file or directory is never replaced.
+                sftp.create_dir(path).await.map_err(to_error)?;
+                Ok(Reply::Done)
+            }
             RemoteAction::Rename { from, to } => {
+                if from == to {
+                    return Ok(Reply::Done);
+                }
+                if sftp.try_exists(&to).await.map_err(to_error)? {
+                    return Err("Destination already exists".into());
+                }
                 sftp.rename(from, to).await.map_err(to_error)?;
                 Ok(Reply::Done)
             }
@@ -200,16 +250,37 @@ impl SessionService {
                 local,
                 remote,
                 resume,
+                batch,
             } => {
                 let name = file_label(&local);
-                self.transfer(events, format!("{id}:upload:{remote}"), name, async move {
-                    if let Some(peer) = resume {
-                        recovery::upload(&sftp, &local, &remote, &peer).await?;
+                let key = format!("{id}:upload:{}", crate::agent::random_id());
+                let ctx = conflicts::TransferContext::new(events, &key, batch);
+                self.transfer(events, key, name, async move {
+                    let done = conflicts::upload(sftp, local, remote, resume, false, ctx).await?;
+                    Ok(if done {
+                        TransferOutcome::Complete(Some(id))
                     } else {
-                        upload(&sftp, &local, &remote).await?;
-                    }
-                    Ok(Some(id))
-                });
+                        TransferOutcome::Skipped
+                    })
+                })?;
+                Ok(Reply::Done)
+            }
+            RemoteAction::UploadTree {
+                local,
+                remote,
+                batch,
+            } => {
+                let name = file_label(&local);
+                let key = format!("{id}:upload:{}", crate::agent::random_id());
+                let ctx = conflicts::TransferContext::new(events, &key, batch);
+                self.transfer(events, key, name, async move {
+                    let done = conflicts::upload(sftp, local, remote, None, true, ctx).await?;
+                    Ok(if done {
+                        TransferOutcome::Complete(Some(id))
+                    } else {
+                        TransferOutcome::Skipped
+                    })
+                })?;
                 Ok(Reply::Done)
             }
             RemoteAction::Download {
@@ -218,27 +289,21 @@ impl SessionService {
                 directory,
                 options,
                 resume,
+                batch,
             } => {
-                let key = format!("{id}:download:{}", local.display());
                 let name = file_label(&local);
-                let transfer_events = events.clone();
-                let progress_key = key.clone();
+                let key = format!("{id}:download:{}", crate::agent::random_id());
+                let ctx = conflicts::TransferContext::new(events, &key, batch);
                 self.transfer(events, key, name, async move {
-                    if directory {
-                        download_directory(sftp, remote, local, options).await?;
+                    let done =
+                        conflicts::download(sftp, remote, local, directory, options, resume, ctx)
+                            .await?;
+                    Ok(if done {
+                        TransferOutcome::Complete(None)
                     } else {
-                        download_file(
-                            sftp,
-                            &remote,
-                            &local,
-                            options,
-                            Some((&transfer_events, &progress_key)),
-                            resume.as_deref(),
-                        )
-                        .await?;
-                    }
-                    Ok(None)
-                });
+                        TransferOutcome::Skipped
+                    })
+                })?;
                 Ok(Reply::Done)
             }
         }
@@ -249,11 +314,14 @@ impl SessionService {
         events: &Events,
         id: String,
         name: String,
-        task: impl Future<Output = Result<Option<u32>, String>> + Send + 'static,
-    ) {
+        task: impl Future<Output = Result<TransferOutcome, String>> + Send + 'static,
+    ) -> Result<(), String> {
+        let admission = self.outstanding_transfers.clone().try_acquire_owned()
+            .map_err(|_| format!("SFTP transfer queue is full ({MAX_OUTSTANDING_TRANSFERS} active or queued). Try again after transfers finish."))?;
         let slots = self.transfer_slots.clone();
         let events = events.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             progress(&events, &id, format!("Queued {name}"), 0.0, false, false).await;
             let Ok(_slot) = slots.acquire_owned().await else {
                 return;
@@ -268,7 +336,7 @@ impl SessionService {
             )
             .await;
             match task.await {
-                Ok(changed) => {
+                Ok(TransferOutcome::Complete(changed)) => {
                     progress(
                         &events,
                         &id,
@@ -284,12 +352,21 @@ impl SessionService {
                             .await;
                     }
                 }
+                Ok(TransferOutcome::Skipped) => {
+                    progress(&events, &id, format!("Skipped {name}"), 0.0, true, false).await;
+                }
                 Err(error) => {
-                    progress(&events, &id, format!("{name}: {error}"), 100.0, true, true).await
+                    progress(&events, &id, format!("{name}: {error}"), 0.0, true, true).await
                 }
             }
         });
+        Ok(())
     }
+}
+
+enum TransferOutcome {
+    Complete(Option<u32>),
+    Skipped,
 }
 
 // REALPATH and OPENDIR are independent read-only requests for the same
@@ -324,8 +401,90 @@ async fn progress(
             id: id.into(),
             text,
             percent,
+            rate_bps: None,
             finished,
             error,
+        })
+        .await;
+}
+
+// Report recent application-level payload throughput, not the theoretical
+// link speed. Resumed bytes are not counted as newly transmitted bytes.
+struct UploadMeter<'a> {
+    status: Option<(&'a Events, &'a str)>,
+    name: String,
+    total: u64,
+    previous: u64,
+    sampled_at: Instant,
+}
+
+impl<'a> UploadMeter<'a> {
+    fn new(status: Option<(&'a Events, &'a str)>, name: String, total: u64, offset: u64) -> Self {
+        Self {
+            status,
+            name,
+            total,
+            previous: offset,
+            sampled_at: Instant::now(),
+        }
+    }
+
+    async fn report(&mut self, done: u64, force: bool) {
+        let Some((events, id)) = self.status else {
+            return;
+        };
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.sampled_at);
+        if !force && elapsed < Duration::from_millis(250) {
+            return;
+        }
+        // Don't replace a valid final sample with a second zero-byte sample.
+        if done == self.previous && done != 0 {
+            return;
+        }
+        let rate = done.saturating_sub(self.previous) as f64 / elapsed.as_secs_f64().max(0.001);
+        transfer_rate(
+            events,
+            id,
+            format!(
+                "{} — {} / {}",
+                self.name,
+                transfer_bytes(done as f64),
+                transfer_bytes(self.total as f64)
+            ),
+            (done as f64 * 100.0 / self.total.max(1) as f64).clamp(0.0, 100.0) as f32,
+            rate,
+        )
+        .await;
+        self.previous = done;
+        self.sampled_at = now;
+    }
+}
+
+pub(crate) fn transfer_bytes(bytes: f64) -> String {
+    let mut amount = bytes;
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
+        if amount < 1024.0 || unit == "TiB" {
+            return if unit == "B" {
+                format!("{amount:.0} {unit}")
+            } else {
+                format!("{amount:.1} {unit}")
+            };
+        }
+        amount /= 1024.0;
+    }
+    unreachable!()
+}
+
+async fn transfer_rate(events: &Events, id: &str, text: String, percent: f32, rate: f64) {
+    events
+        .send_async(BackendEvent::Progress {
+            id: id.into(),
+            text,
+            percent,
+            rate_bps: Some(rate),
+            finished: false,
+            error: false,
         })
         .await;
 }
@@ -341,13 +500,52 @@ fn file_label(path: &Path) -> String {
         .into_owned()
 }
 
-async fn upload(sftp: &SftpSession, local: &Path, remote: &str) -> Result<(), String> {
-    let mut input = tokio::fs::File::open(local).await.map_err(to_error)?;
-    let mut output = sftp.create(remote).await.map_err(to_error)?;
-    tokio::io::copy(&mut input, &mut output)
-        .await
-        .map_err(to_error)?;
-    output.shutdown().await.map_err(to_error)
+// Drag-and-drop uses exclusive destination creation; never silently replace
+// a file, merge an existing directory, or follow symlinks in a source tree.
+async fn upload_tree(
+    sftp: &SftpSession,
+    local: PathBuf,
+    remote: String,
+    ctx: &conflicts::TransferContext,
+) -> Result<(), String> {
+    let root_name = file_label(&local);
+    let mut pending = vec![(local, remote)];
+    let mut count = 0;
+    let mut path_bytes = 0usize;
+    while let Some((local, remote)) = pending.pop() {
+        count += 1;
+        if count > MAX_DIRECTORY_ENTRIES {
+            return Err("Upload directory tree too large".into());
+        }
+        let metadata = checked_interactive_metadata(&local).await?;
+        if metadata.is_dir() {
+            sftp.create_dir(&remote).await.map_err(to_error)?;
+            let mut children = tokio::fs::read_dir(&local).await.map_err(to_error)?;
+            while let Some(child) = children.next_entry().await.map_err(to_error)? {
+                let name = child
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| "Upload path is not Unicode")?;
+                let destination = join_remote(&remote, safe_name(&name)?);
+                path_bytes =
+                    path_bytes.saturating_add(child.path().as_os_str().len() + destination.len());
+                if count + pending.len() >= MAX_DIRECTORY_ENTRIES || path_bytes > 32 * 1024 * 1024 {
+                    return Err("Upload directory tree too large".into());
+                }
+                pending.push((child.path(), destination));
+            }
+        } else if metadata.is_file() {
+            // Folder uploads report the current file's progress and rate.
+            let name = format!(
+                "Uploading {root_name} / {} (current file)",
+                file_label(&local)
+            );
+            conflicts::upload_regular(sftp, &local, &remote, ctx, name).await?;
+        } else {
+            return Err("Upload source must be a regular file or directory".into());
+        }
+    }
+    Ok(())
 }
 
 // The agent path is intentionally separate from the queued interactive
@@ -358,6 +556,7 @@ pub(super) async fn agent_upload(
     remote: &str,
     permit: crate::agent::Permit,
     display: &super::AgentDisplay,
+    approved: crate::agent_upload::ManifestSummary,
 ) -> Result<u64, String> {
     use crate::agent_upload::validate_paths;
     validate_paths(local, remote)?;
@@ -365,9 +564,14 @@ pub(super) async fn agent_upload(
         return Err("Upload authorization expired or revoked".into());
     }
     let transfer = async {
-        display.lock().unwrap().output =
-            b"Inspecting source and calculating transfer size...".to_vec();
-        let (entries, total) = plan_agent_upload(local, remote, &permit).await?;
+        display.lock().unwrap().output = b"Rechecking the inspected upload manifest...".to_vec();
+        let (entries, summary) = plan_agent_upload(local, remote, &permit).await?;
+        if summary != approved {
+            return Err(
+                "Upload source changed after inspection; submit a new upload request".into(),
+            );
+        }
+        let total = summary.total_bytes;
         display.lock().unwrap().progress = Some((0, total));
         if !permit.valid() {
             return Err("Upload authorization expired or revoked".into());
@@ -377,9 +581,11 @@ pub(super) async fn agent_upload(
             .request_subsystem(true, "sftp")
             .await
             .map_err(to_error)?;
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(to_error)?;
+        let sftp = Arc::new(
+            SftpSession::new(channel.into_stream())
+                .await
+                .map_err(to_error)?,
+        );
         let result = async {
             let mut sent = 0u64;
             for entry in entries {
@@ -394,7 +600,7 @@ pub(super) async fn agent_upload(
                         return Err("Source file size changed since inspection".into());
                     }
                     let count = upload_agent_file(
-                        &sftp,
+                        sftp.clone(),
                         &mut input,
                         size,
                         &entry.remote,
@@ -426,8 +632,14 @@ pub(super) async fn agent_upload(
             Ok(sent)
         }
         .await;
-        let _ = sftp.close().await;
-        result.map_err(|e: String| format!("{e}; destination may contain partial results"))
+        if result.is_ok() {
+            let _ = sftp.close().await;
+        }
+        result.map_err(|e: String| {
+            format!(
+                "{e}; completed files and newly created directories may remain, while incomplete file data is kept under hidden staging names"
+            )
+        })
     };
     tokio::pin!(transfer);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -435,11 +647,21 @@ pub(super) async fn agent_upload(
         tokio::select! {
             biased;
             _ = tick.tick() => if !permit.valid() {
-                return Err("Upload timed out or access was revoked; remote file may be incomplete".into());
+                return Err("Upload timed out or access was revoked; hidden staging files or newly created directories may remain, but incomplete file data is not published under final filenames".into());
             },
             result = &mut transfer => return result,
         }
     }
+}
+
+pub(super) async fn inspect_agent_upload(
+    local: &str,
+    remote: &str,
+    permit: &crate::agent::Permit,
+) -> Result<crate::agent_upload::ManifestSummary, String> {
+    crate::agent_upload::validate_paths(local, remote)?;
+    let (_, summary) = plan_agent_upload(local, remote, permit).await?;
+    Ok(summary)
 }
 
 struct AgentUploadEntry {
@@ -453,7 +675,7 @@ async fn plan_agent_upload(
     local: &str,
     remote: &str,
     permit: &crate::agent::Permit,
-) -> Result<(Vec<AgentUploadEntry>, u64), String> {
+) -> Result<(Vec<AgentUploadEntry>, crate::agent_upload::ManifestSummary), String> {
     // Bound manifest memory independently of the amount of file data.
     const MAX_ENTRIES: usize = 100_000;
     const MAX_PATH_BYTES: usize = 32 * 1024 * 1024;
@@ -507,13 +729,99 @@ async fn plan_agent_upload(
             size,
         });
     }
-    Ok((entries, total))
+    entries.sort_by(|left, right| left.remote.cmp(&right.remote));
+    let mut fingerprint = blake3::Hasher::new();
+    let mut file_count = 0;
+    let mut directory_count = 0;
+    for entry in &entries {
+        fingerprint.update(&(entry.local.len() as u64).to_le_bytes());
+        fingerprint.update(entry.local.as_bytes());
+        fingerprint.update(&(entry.remote.len() as u64).to_le_bytes());
+        fingerprint.update(entry.remote.as_bytes());
+        if let Some(size) = entry.size {
+            file_count += 1;
+            fingerprint.update(&[1]);
+            fingerprint.update(&size.to_le_bytes());
+        } else {
+            directory_count += 1;
+            fingerprint.update(&[0]);
+        }
+    }
+    Ok((
+        entries,
+        crate::agent_upload::ManifestSummary {
+            file_count,
+            directory_count,
+            total_bytes: total,
+            fingerprint: *fingerprint.finalize().as_bytes(),
+        },
+    ))
+}
+
+// A manual file-picker or drag operation is explicitly initiated by the
+// user. Readable files on shared volumes and in group-owned folders are valid
+// sources. The stricter agent manifest and ownership checks below still apply
+// to all autonomous uploads.
+async fn checked_interactive_metadata(path: &Path) -> Result<std::fs::Metadata, String> {
+    if !path.is_absolute() {
+        return Err("Upload source must be an absolute path".into());
+    }
+    for ancestor in path.ancestors() {
+        let metadata = tokio::fs::symlink_metadata(ancestor)
+            .await
+            .map_err(to_error)?;
+        if metadata.file_type().is_symlink() {
+            return Err("Upload source must not use symbolic links".into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err("Upload source must not use reparse points".into());
+            }
+        }
+    }
+    let metadata = tokio::fs::symlink_metadata(path).await.map_err(to_error)?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err("Upload source must be a regular file or directory".into());
+    }
+    Ok(metadata)
+}
+
+async fn open_interactive_source(path: &Path) -> Result<tokio::fs::File, String> {
+    let expected = checked_interactive_metadata(path).await?;
+    if !expected.is_file() {
+        return Err("Upload source must be a regular file".into());
+    }
+    let path = path.to_owned();
+    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1).custom_flags(0x00200000);
+        }
+        let file = options.open(path).map_err(to_error)?;
+        if !conflicts::same_local_file(&expected, &file.metadata().map_err(to_error)?) {
+            return Err("Upload source changed while opening; retry the transfer".into());
+        }
+        Ok(file)
+    })
+    .await
+    .map_err(to_error)??;
+    Ok(tokio::fs::File::from_std(file))
 }
 
 async fn checked_agent_metadata(local: &str) -> Result<std::fs::Metadata, String> {
     let path = PathBuf::from(local);
     // Do not follow symlinks, junctions or other reparse points. Opening
-    // occurs only after approval; these checks are not a same-user sandbox.
+    // occurs only after authorization; these checks are not a same-user sandbox.
     for ancestor in path.ancestors().filter(|p| p.has_root()) {
         let metadata = tokio::fs::symlink_metadata(ancestor)
             .await
@@ -529,7 +837,22 @@ async fn checked_agent_metadata(local: &str) -> Result<std::fs::Metadata, String
             }
         }
     }
-    tokio::fs::symlink_metadata(&path).await.map_err(to_error)
+    let metadata = tokio::fs::symlink_metadata(&path).await.map_err(to_error)?;
+    let protected_directory = if metadata.is_dir() {
+        path.as_path()
+    } else {
+        path.parent()
+            .ok_or("Upload source has no parent directory")?
+    };
+    #[cfg(unix)]
+    if !crate::storage::unix_directory_is_private(protected_directory) {
+        return Err("Upload source directory can be replaced by another user".into());
+    }
+    #[cfg(windows)]
+    if !crate::storage::windows_directory_is_not_shared_writable(protected_directory) {
+        return Err("Upload source directory can be replaced by another Windows account".into());
+    }
+    Ok(metadata)
 }
 
 async fn open_agent_source(local: &str) -> Result<tokio::fs::File, String> {
@@ -557,11 +880,26 @@ async fn open_agent_source(local: &str) -> Result<tokio::fs::File, String> {
         if !metadata.is_file() {
             return Err("Upload source must be a regular file".into());
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let uid = unsafe { libc::geteuid() };
+            if (metadata.uid() != uid && metadata.uid() != 0)
+                || metadata.mode() & 0o022 != 0
+                || metadata.nlink() != 1
+            {
+                return Err(
+                    "Upload source file is writable by another user or has multiple links".into(),
+                );
+            }
+        }
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            if metadata.file_attributes() & 0x400 != 0 {
-                return Err("Upload source must not use reparse points".into());
+            if metadata.file_attributes() & 0x400 != 0
+                || !crate::storage::windows_file_is_not_shared_writable(&file)
+            {
+                return Err("Upload source file is not a private regular file".into());
             }
         }
         Ok(file)
@@ -574,7 +912,7 @@ async fn open_agent_source(local: &str) -> Result<tokio::fs::File, String> {
 // Explicit transfer inputs and authorization/progress context.
 #[allow(clippy::too_many_arguments)]
 async fn upload_agent_file(
-    sftp: &SftpSession,
+    sftp: Arc<SftpSession>,
     input: &mut tokio::fs::File,
     size: u64,
     remote: &str,
@@ -587,20 +925,20 @@ async fn upload_agent_file(
     if !permit.valid() {
         return Err("Upload authorization expired or revoked".into());
     }
-    // EXCLUDE is the protocol-level no-overwrite guarantee, not a
-    // racy check for existence followed by a truncating open.
+    let staging = remote_staging_path(remote);
+    // EXCLUDE prevents a random-name collision from opening an existing file.
+    // The final path is published only after the complete staging file closes.
     let mut output = sftp
         .open_with_flags(
-            remote,
+            &staging,
             OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
         )
         .await
-        .map_err(|e| {
-            format!("Cannot create destination (existing files are not overwritten): {e}")
-        })?;
+        .map_err(|e| format!("Cannot create remote staging file: {e}"))?;
+    let mut stage = RemoteUploadStage::new(sftp.clone(), staging);
     let mut sent = 0;
     let mut buffer = vec![0; 32 * 1024];
-    let result = async {
+    let result: Result<u64, String> = async {
         while sent < size {
             if !permit.valid() {
                 return Err("Upload authorization expired or revoked".into());
@@ -621,7 +959,98 @@ async fn upload_agent_file(
         Ok(sent)
     }
     .await;
-    result.map_err(|e: String| format!("{e}; remote file may be incomplete"))
+    drop(output);
+    match result {
+        Ok(count) if permit.valid() => {
+            match sftp.rename(stage.path.clone(), remote.to_owned()).await {
+                Ok(()) => {
+                    stage.finished = true;
+                    Ok(count)
+                }
+                Err(error) => {
+                    let removed = stage.remove().await;
+                    Err(if removed {
+                        format!(
+                            "Cannot publish completed upload to {remote} (the destination may already exist): {error}"
+                        )
+                    } else {
+                        format!(
+                            "Cannot publish completed upload to {remote}: {error}; staging file may remain at {}",
+                            stage.path
+                        )
+                    })
+                }
+            }
+        }
+        Ok(_) => {
+            let removed = stage.remove().await;
+            Err(if removed {
+                "Upload authorization expired or revoked; incomplete staging data was discarded"
+                    .into()
+            } else {
+                format!(
+                    "Upload authorization expired or revoked; staging file may remain at {}",
+                    stage.path
+                )
+            })
+        }
+        Err(error) => {
+            let removed = stage.remove().await;
+            Err(if removed {
+                format!("{error}; incomplete staging data was discarded")
+            } else {
+                format!("{error}; staging file may remain at {}", stage.path)
+            })
+        }
+    }
+}
+
+fn remote_staging_path(remote: &str) -> String {
+    let parent = remote.rsplit_once('/').map_or("", |(parent, _)| parent);
+    join_remote(
+        parent,
+        &format!(".rterm-upload-{}.part", crate::agent::random_id()),
+    )
+}
+
+struct RemoteUploadStage {
+    sftp: Arc<SftpSession>,
+    path: String,
+    finished: bool,
+}
+
+impl RemoteUploadStage {
+    fn new(sftp: Arc<SftpSession>, path: String) -> Self {
+        Self {
+            sftp,
+            path,
+            finished: false,
+        }
+    }
+
+    async fn remove(&mut self) -> bool {
+        match self.sftp.remove_file(self.path.clone()).await {
+            Ok(()) => {
+                self.finished = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for RemoteUploadStage {
+    fn drop(&mut self) {
+        if !self.finished
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let sftp = self.sftp.clone();
+            let path = self.path.clone();
+            runtime.spawn(async move {
+                let _ = sftp.remove_file(path).await;
+            });
+        }
+    }
 }
 
 async fn download_directory(
@@ -631,8 +1060,29 @@ async fn download_directory(
     options: DownloadOptions,
 ) -> Result<(), String> {
     let parent = local.parent().ok_or("Missing download directory")?;
+    #[cfg(unix)]
+    if !crate::storage::unix_directory_is_private(parent) {
+        return Err(
+            "Download directory is not protected against replacement by another user".into(),
+        );
+    }
+    #[cfg(windows)]
+    if !crate::storage::windows_directory_is_not_shared_writable(parent) {
+        return Err("Download directory is writable by another Windows account".into());
+    }
     tokio::fs::create_dir_all(parent).await.map_err(to_error)?;
+    #[cfg(unix)]
+    if !crate::storage::unix_directory_is_private(parent) {
+        return Err(
+            "Download directory is not protected against replacement by another user".into(),
+        );
+    }
+    #[cfg(windows)]
+    if !crate::storage::windows_directory_is_not_shared_writable(parent) {
+        return Err("Download directory is writable by another Windows account".into());
+    }
     let mut folders = vec![(remote, local)];
+    let mut entry_count = 0;
     while let Some((remote, local)) = folders.pop() {
         // Never merge a server-controlled directory tree into existing local
         // files, symlinks, or junctions. Each directory must be newly created.
@@ -642,8 +1092,25 @@ async fn download_directory(
                 local.display()
             )
         })?;
+        #[cfg(unix)]
+        if !crate::storage::unix_directory_is_private(&local) {
+            return Err("Created download directory is writable by another user".into());
+        }
+        #[cfg(windows)]
+        if !crate::storage::windows_directory_is_not_shared_writable(&local) {
+            return Err("Created download directory is writable by another Windows account".into());
+        }
         for entry in sftp.read_dir(&remote).await.map_err(to_error)? {
+            entry_count += 1;
+            if entry_count > MAX_DIRECTORY_ENTRIES {
+                return Err(format!(
+                    "Remote directory tree exceeds {MAX_DIRECTORY_ENTRIES} entries"
+                ));
+            }
             let name = entry.file_name();
+            if name.len() > MAX_ENTRY_NAME_BYTES {
+                return Err("Remote filename exceeds 4096 bytes".into());
+            }
             if matches!(name.as_str(), "." | "..") {
                 continue;
             }
@@ -675,8 +1142,9 @@ pub(crate) fn join_remote(directory: &str, name: &str) -> String {
 pub(crate) fn safe_name(name: &str) -> Result<&str, String> {
     let mut parts = Path::new(name).components();
     if name.is_empty()
+        || name.len() > MAX_ENTRY_NAME_BYTES
         || name.contains(['/', '\\'])
-        || name.chars().any(char::is_control)
+        || crate::agent_upload::has_unsafe_text(name)
         || (cfg!(windows) && crate::agent_upload::invalid_windows_name(name))
         || !matches!(parts.next(), Some(Component::Normal(_)))
         || parts.next().is_some()
@@ -694,12 +1162,53 @@ async fn download_file(
     status: Option<(&Events, &str)>,
     resume: Option<&str>,
 ) -> Result<(), String> {
+    download_file_with_replace(sftp, remote, local, options, status, resume, None).await
+}
+
+async fn download_file_with_replace(
+    sftp: Arc<SftpSession>,
+    remote: &str,
+    local: &Path,
+    options: DownloadOptions,
+    status: Option<(&Events, &str)>,
+    resume: Option<&str>,
+    replace: Option<std::fs::Metadata>,
+) -> Result<(), String> {
     let metadata = sftp.metadata(remote).await.map_err(to_error)?;
     let size = metadata.len();
     let directory = local.parent().ok_or("Missing download directory")?;
     tokio::fs::create_dir_all(directory)
         .await
         .map_err(to_error)?;
+    // Validate the user-selected path before resolving it. Canonicalizing
+    // first would discard a hostile symlink/junction ancestor from the checks.
+    #[cfg(windows)]
+    if !crate::storage::windows_directory_is_not_shared_writable(directory) {
+        return Err("Download directory is writable by another Windows account".into());
+    }
+    #[cfg(unix)]
+    if !crate::storage::unix_directory_is_private(directory) {
+        return Err(
+            "Download directory is not protected against replacement by another user".into(),
+        );
+    }
+    // Resolve directory aliases once and use the resulting destination for
+    // staging and publication. Reusing the caller's path after a long transfer
+    // would let a retargeted symlink/junction redirect the final rename.
+    let directory = std::fs::canonicalize(directory).map_err(to_error)?;
+    let local = directory.join(local.file_name().ok_or("Missing download name")?);
+    #[cfg(windows)]
+    if !crate::storage::windows_directory_is_not_shared_writable(
+        local.parent().ok_or("Missing download directory")?,
+    ) {
+        return Err("Download directory is writable by another Windows account".into());
+    }
+    #[cfg(unix)]
+    if !crate::storage::unix_directory_is_private(&directory) {
+        return Err(
+            "Download directory is not protected against replacement by another user".into(),
+        );
+    }
 
     // Each worker owns a file handle and writes a disjoint range. Publish the
     // temporary file only after all ranges complete to avoid exposing partial downloads.
@@ -710,7 +1219,7 @@ async fn download_file(
     };
     let (resumable, temporary, staging, work) = if let Some(peer) = resume {
         let (download, ranges, offsets) =
-            recovery::Download::open(&sftp, remote, local, peer, count, size).await?;
+            recovery::Download::open(&sftp, remote, &local, peer, count, size).await?;
         let work = ranges
             .into_iter()
             .zip(offsets)
@@ -719,7 +1228,11 @@ async fn download_file(
         let path = download.part.clone();
         (Some(Arc::new(download)), None, path, work)
     } else {
-        let file = tempfile::NamedTempFile::new_in(directory).map_err(to_error)?;
+        let file = tempfile::NamedTempFile::new_in(&directory).map_err(to_error)?;
+        #[cfg(windows)]
+        if !crate::storage::windows_file_is_not_shared_writable(file.as_file()) {
+            return Err("Download staging file is writable by another Windows account".into());
+        }
         file.as_file().set_len(size).map_err(to_error)?;
         let range_size = size.div_ceil(count);
         let work = (0..count)
@@ -774,9 +1287,8 @@ async fn download_file(
                 let done = bytes_done.load(Ordering::Relaxed);
                 let percent = done as f32 * 100.0 / size.max(1) as f32;
                 let speed = (done - resumed) as f64 / started.elapsed().as_secs_f64().max(0.1);
-                let mib = 1024.0 * 1024.0;
-                let text = format!("{}: {:.1} MB / {:.1} MB @ {:.1} MB/s", file_label(local), done as f64 / mib, size as f64 / mib, speed / mib);
-                progress(events, id, text, percent, false, false).await;
+                let text = format!("{} — {} / {}", file_label(&local), transfer_bytes(done as f64), transfer_bytes(size as f64));
+                transfer_rate(events, id, text, percent, speed).await;
             }
         }
     }
@@ -788,18 +1300,34 @@ async fn download_file(
         if let Some(seconds) = metadata.atime {
             times = times.set_accessed(UNIX_EPOCH + Duration::from_secs(seconds.into()));
         }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&staging)
-            .map_err(to_error)?
-            .set_times(times)
-            .map_err(to_error)?;
+        if let Some(download) = &resumable {
+            download.set_times(times)?;
+        } else if let Some(temporary) = &temporary {
+            temporary.as_file().set_times(times).map_err(to_error)?;
+        }
     }
     if let Some(download) = resumable {
-        download.publish(&sftp, remote, local).await?;
+        download.publish(&sftp, remote).await?;
     } else if let Some(mut temporary) = temporary {
         temporary.flush().map_err(to_error)?;
-        temporary.persist(local).map_err(to_error)?;
+        if let Some(expected) = replace {
+            let target = std::fs::symlink_metadata(&local).map_err(to_error)?;
+            if !conflicts::same_local_file(&expected, &target) {
+                return Err("Replacement destination changed; retry to confirm again".into());
+            }
+            temporary
+                .persist(&local)
+                .map_err(|error| to_error(error.error))?;
+            return Ok(());
+        }
+        temporary.persist_noclobber(&local).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                "Download destination already exists; choose another folder or remove it first"
+                    .into()
+            } else {
+                to_error(error.error)
+            }
+        })?;
     }
     Ok(())
 }
@@ -818,11 +1346,13 @@ struct RangeCopy {
 impl RangeCopy {
     async fn run(self) -> Result<(), String> {
         let mut input = self.sftp.open(&self.remote).await.map_err(to_error)?;
-        let mut output = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.staging)
-            .await
-            .map_err(to_error)?;
+        let mut output = tokio::fs::File::from_std(recovery::open_staging(
+            &self.staging,
+            false,
+            true,
+            false,
+            false,
+        )?);
         if self.start > 0 {
             input
                 .seek(SeekFrom::Start(self.start))
@@ -864,177 +1394,13 @@ impl RangeCopy {
 }
 
 #[cfg(test)]
-mod listing_tests {
-    use super::*;
-    use russh_sftp::{
-        protocol::{File, Handle, Name, Status, StatusCode},
-        server,
-    };
+#[path = "../../tests/unit/backend/sftp_listing_tests.rs"]
+mod listing_tests;
 
-    struct DirectoryFixture {
-        batch: usize,
-    }
+#[cfg(test)]
+#[path = "../../tests/unit/backend/sftp_agent_upload_source_tests.rs"]
+mod agent_upload_source_tests;
 
-    impl server::Handler for DirectoryFixture {
-        type Error = StatusCode;
-        fn unimplemented(&self) -> Self::Error {
-            StatusCode::OpUnsupported
-        }
-        async fn realpath(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
-            Ok(Name {
-                id,
-                files: vec![File::dummy("/fixture")],
-            })
-        }
-        async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-            assert!(path == "." || path == "/fixture");
-            self.batch = 0;
-            Ok(Handle {
-                id,
-                handle: "dir".into(),
-            })
-        }
-        async fn readdir(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
-            if self.batch == 3 {
-                return Err(StatusCode::Eof);
-            }
-            let first = self.batch * 100;
-            self.batch += 1;
-            Ok(Name {
-                id,
-                files: (first..first + 100)
-                    .map(|i| File::dummy(format!("file-{i:03}")))
-                    .collect(),
-            })
-        }
-        async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
-            Ok(Status {
-                id,
-                status_code: StatusCode::Ok,
-                error_message: String::new(),
-                language_tag: String::new(),
-            })
-        }
-    }
-
-    // Simulate a network link rather than delaying the serial SFTP handler:
-    // concurrently submitted packets can travel in the same latency window.
-    async fn delayed_link(
-        mut read: impl tokio::io::AsyncRead + Unpin,
-        mut write: impl tokio::io::AsyncWrite + Unpin,
-        delay: Duration,
-    ) {
-        let mut buf = vec![0; 256 * 1024];
-        while let Ok(mut count) = read.read(&mut buf).await {
-            if count == 0 {
-                break;
-            }
-            while count < buf.len() {
-                match tokio::time::timeout(Duration::from_millis(1), read.read(&mut buf[count..]))
-                    .await
-                {
-                    Ok(Ok(n)) if n > 0 => count += n,
-                    _ => break,
-                }
-            }
-            tokio::time::sleep(delay).await;
-            if write.write_all(&buf[..count]).await.is_err() {
-                break;
-            }
-        }
-        let _ = write.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn listing_returns_all_batches_and_canonical_path() {
-        let (client, stream) = tokio::io::duplex(1024 * 1024);
-        server::run(stream, DirectoryFixture { batch: 0 }).await;
-        let session = SftpSession::new(client).await.unwrap();
-        let (path, entries) = list_directory(&session, ".").await.unwrap();
-        let mut names: Vec<_> = entries.map(|entry| entry.file_name()).collect();
-        names.sort();
-        assert_eq!(path, "/fixture");
-        assert_eq!(
-            names,
-            (0..300).map(|i| format!("file-{i:03}")).collect::<Vec<_>>()
-        );
-        session.close().await.unwrap();
-    }
-
-    #[test]
-    fn rejects_unsafe_download_names() {
-        for name in [
-            "",
-            ".",
-            "..",
-            "../escape",
-            "dir/file",
-            "dir\\file",
-            "a\0b",
-            "a\nb",
-        ] {
-            assert!(safe_name(name).is_err(), "{name:?}");
-        }
-        for name in [
-            "NUL",
-            "con.txt",
-            "COM1",
-            "LPT².log",
-            "file:stream",
-            "file.",
-            "file ",
-            "a?b",
-        ] {
-            assert!(crate::agent_upload::invalid_windows_name(name), "{name:?}");
-        }
-        assert_eq!(safe_name(".config").unwrap(), ".config");
-        assert_eq!(safe_name("file name.txt").unwrap(), "file name.txt");
-    }
-
-    #[tokio::test]
-    #[ignore = "manual SFTP latency benchmark"]
-    async fn listing_latency_benchmark() {
-        let (client, proxy_client) = tokio::io::duplex(1024 * 1024);
-        let (proxy_server, stream) = tokio::io::duplex(1024 * 1024);
-        let (cr, cw) = tokio::io::split(proxy_client);
-        let (sr, sw) = tokio::io::split(proxy_server);
-        let delay = Duration::from_millis(20);
-        tokio::spawn(delayed_link(cr, sw, delay));
-        tokio::spawn(delayed_link(sr, cw, delay));
-        server::run(stream, DirectoryFixture { batch: 0 }).await;
-        let start = Instant::now();
-        let session = SftpSession::new(client).await.unwrap();
-        let init = start.elapsed();
-        let mut sequential = Vec::new();
-        let mut overlapped = Vec::new();
-        for _ in 0..5 {
-            let start = Instant::now();
-            let path = session.canonicalize(".").await.unwrap();
-            let mut old: Vec<_> = session
-                .read_dir(&path)
-                .await
-                .unwrap()
-                .map(|f| f.file_name())
-                .collect();
-            sequential.push(start.elapsed());
-            let start = Instant::now();
-            let (path, entries) = list_directory(&session, ".").await.unwrap();
-            let mut new: Vec<_> = entries.map(|f| f.file_name()).collect();
-            overlapped.push(start.elapsed());
-            assert_eq!(path, "/fixture");
-            old.sort();
-            new.sort();
-            assert_eq!(new, old);
-            assert_eq!(new.len(), 300);
-        }
-        sequential.sort();
-        overlapped.sort();
-        println!(
-            "SFTP benchmark (40ms simulated RTT, 300 entries, median of 5): init={:.1}ms sequential={:.1}ms overlapped={:.1}ms",
-            init.as_secs_f64() * 1000.0,
-            sequential[2].as_secs_f64() * 1000.0,
-            overlapped[2].as_secs_f64() * 1000.0
-        );
-        session.close().await.unwrap();
-    }
-}
+#[cfg(test)]
+#[path = "../../tests/unit/backend/sftp_transfer_queue.rs"]
+mod transfer_queue_tests;

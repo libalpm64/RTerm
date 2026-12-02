@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -25,8 +25,43 @@ struct Pending {
 struct Transfer {
     text: String,
     percent: f32,
+    rate_bps: Option<f64>,
     expires: Option<Instant>,
     error: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TransferFilter {
+    #[default]
+    All,
+    Pending,
+    Completed,
+    Failed,
+    Skipped,
+}
+
+impl TransferFilter {
+    const OPTIONS: [(Self, &'static str); 5] = [
+        (Self::All, "All"),
+        (Self::Pending, "Pending"),
+        (Self::Completed, "Completed"),
+        (Self::Failed, "Failed"),
+        (Self::Skipped, "Skipped"),
+    ];
+
+    fn matches(self, row: &Transfer) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pending => row.expires.is_none(),
+            Self::Failed => row.error,
+            Self::Skipped => {
+                row.expires.is_some() && !row.error && row.text.starts_with("Skipped ")
+            }
+            Self::Completed => {
+                row.expires.is_some() && !row.error && !row.text.starts_with("Skipped ")
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -41,8 +76,12 @@ enum Action {
     Clear,
     JumpCommand(bool),
     Explorer,
+    FileWorkspace,
     Sessions,
     BottomShell,
+    SplitNew(splits::Direction),
+    SinglePane,
+    FreeType(bool),
     Zoom(f32),
     ResetZoom,
     Keys,
@@ -69,6 +108,7 @@ pub(crate) struct App {
     ssh_tabs: BTreeMap<u64, ssh_reconnect::SshTab>,
     host_trust: host_trust::Trust,
     pub(crate) settings: Settings,
+    pub(crate) updater: crate::updater::Updater,
     pub(crate) theme: Theme,
     pub(crate) wallpaper: Option<crate::background::Wallpaper>,
     agent: agent_ui::State,
@@ -77,6 +117,8 @@ pub(crate) struct App {
     pub(crate) dialog: Option<Dialog>,
     pub(crate) message: Option<String>,
     pub(crate) profiles: Vec<Profile>,
+    pub(crate) session_folders: BTreeSet<String>,
+    session_folder_ui: sessions::FolderUi,
     pub(crate) vault_keys: Vec<SshKey>,
     pub(crate) vault_password: Option<String>,
     vault_key: Option<storage::VaultKey>,
@@ -87,6 +129,7 @@ pub(crate) struct App {
     pub(crate) keys: KeyManager,
     pub(crate) explorer: Explorer,
     terminals: Vec<Terminal>,
+    splits: splits::Splits,
     bottom_shell: Option<Terminal>,
     bottom_open: bool,
     bottom_focus: bool,
@@ -111,7 +154,12 @@ pub(crate) struct App {
     active_filter: String,
     dock_fraction: f32,
     transfers: BTreeMap<String, Transfer>,
+    pub(crate) transfer_queue_open: bool,
+    transfer_queue_height: f32,
+    transfer_filter: TransferFilter,
+    transfer_conflicts: VecDeque<crate::backend::ConflictPrompt>,
     last_activity: Instant,
+    last_service: Instant,
     exit_confirmed: bool,
     deferred_events: Vec<BackendEvent>,
     highlighter: Highlighter,
@@ -120,6 +168,11 @@ pub(crate) struct App {
 impl App {
     pub(crate) fn new(context: &egui::Context) -> Self {
         Self::with_settings(context, Settings::load(), true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fixture(context: &egui::Context) -> Self {
+        Self::with_settings(context, Settings::benchmark_defaults(), false)
     }
 
     fn with_settings(context: &egui::Context, settings: Settings, restore_sessions: bool) -> Self {
@@ -140,8 +193,11 @@ impl App {
         theme.apply(context);
         let (backend, events) = Backend::new(context);
         let locked = restore_sessions && settings.on("vault_enabled") && storage::vault_exists();
-        let mut profiles = if locked || !restore_sessions {
-            Vec::new()
+        let storage::SavedSessions {
+            mut profiles,
+            mut folders,
+        } = if locked || !restore_sessions {
+            storage::SavedSessions::default()
         } else {
             storage::load_profiles()
         };
@@ -150,8 +206,9 @@ impl App {
             && !locked
             && let Ok((vault, _)) = storage::load_vault("")
         {
-            if profiles.is_empty() {
+            if profiles.is_empty() && folders.is_empty() {
                 profiles = vault.profiles;
+                folders = vault.session_folders;
             }
             vault_keys = vault.keys;
         }
@@ -189,6 +246,7 @@ impl App {
             ssh_tabs: BTreeMap::new(),
             host_trust: host_trust::Trust::new(restore_sessions),
             settings,
+            updater: Default::default(),
             theme,
             wallpaper,
             agent: Default::default(),
@@ -201,6 +259,8 @@ impl App {
             dialog: None,
             message: background_error,
             profiles,
+            session_folders: folders,
+            session_folder_ui: Default::default(),
             vault_keys,
             vault_password: None,
             vault_key: None,
@@ -211,6 +271,7 @@ impl App {
             keys: KeyManager::default(),
             explorer: Explorer::new(),
             terminals: Vec::new(),
+            splits: Default::default(),
             bottom_shell: None,
             bottom_open: false,
             bottom_focus: false,
@@ -235,7 +296,12 @@ impl App {
             active_filter: String::new(),
             dock_fraction: 0.30,
             transfers: BTreeMap::new(),
+            transfer_queue_open: false,
+            transfer_queue_height: 190.0,
+            transfer_filter: TransferFilter::All,
+            transfer_conflicts: VecDeque::new(),
             last_activity: Instant::now(),
+            last_service: Instant::now(),
             exit_confirmed: false,
             deferred_events: Vec::new(),
             highlighter,
@@ -258,6 +324,8 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        self.updater.poll();
+        self.explorer.prune_editor_state(context);
         let mut completed = Vec::new();
         let mut startup_error = None;
         for terminal in self
@@ -332,8 +400,40 @@ impl App {
             );
         }
         let now = Instant::now();
-        self.transfers
-            .retain(|_, transfer| transfer.expires.is_none_or(|time| time > now));
+        if let Some(expiry) = self
+            .transfers
+            .values()
+            .filter_map(|row| row.expires)
+            .filter(|time| *time > now)
+            .min()
+        {
+            context.request_repaint_after(expiry.saturating_duration_since(now));
+        }
+        // Keep a bounded in-memory history for the transfer queue, while
+        // expired cards disappear from the compact overlay.
+        let mut completed: Vec<_> = self
+            .transfers
+            .iter()
+            .filter_map(|(id, transfer)| transfer.expires.map(|time| (time, id.clone())))
+            .collect();
+        if completed.len() > 200 {
+            completed.sort_unstable();
+            let excess = completed.len() - 200;
+            for (_, id) in completed.into_iter().take(excess) {
+                self.transfers.remove(&id);
+            }
+        }
+        self.transfer_conflicts
+            .retain(|conflict| !conflict.is_closed());
+        if self.file_interaction_allowed()
+            && let Some(conflict) = self.transfer_conflicts.pop_front()
+        {
+            self.dialog = Some(Dialog::TransferConflict {
+                conflict,
+                remember: false,
+            });
+            context.request_repaint();
+        }
     }
 
     fn handle_event(&mut self, event: BackendEvent) {
@@ -401,6 +501,7 @@ impl App {
                 id,
                 text,
                 percent,
+                rate_bps,
                 finished,
                 error,
             } => {
@@ -410,12 +511,19 @@ impl App {
                     Transfer {
                         text,
                         percent,
+                        rate_bps,
                         expires,
                         error,
                     },
                 );
             }
+            BackendEvent::TransferConflict(conflict) => {
+                if !self.locked {
+                    self.transfer_conflicts.push_back(conflict);
+                }
+            }
             BackendEvent::RemoteChanged(id) => self.refresh_remote_if(id),
+            BackendEvent::LocalChanged => self.explorer.refresh_local(),
         }
     }
 
@@ -425,9 +533,15 @@ impl App {
 
     pub(crate) fn save_profiles(&mut self) -> Result<(), String> {
         if let Some(key) = &self.vault_key {
-            storage::save_vault(&self.profiles, &self.vault_keys, key, false)
+            storage::save_vault(
+                &self.profiles,
+                &self.session_folders,
+                &self.vault_keys,
+                key,
+                false,
+            )
         } else {
-            storage::save_profiles(&self.profiles)
+            storage::save_profiles(&self.profiles, &self.session_folders)
         }
     }
 
@@ -468,7 +582,13 @@ impl App {
 
     pub(crate) fn create_vault(&mut self, password: &str) -> Result<(), String> {
         let key = storage::VaultKey::derive(password);
-        storage::save_vault(&self.profiles, &self.vault_keys, &key, true)?;
+        storage::save_vault(
+            &self.profiles,
+            &self.session_folders,
+            &self.vault_keys,
+            &key,
+            true,
+        )?;
         self.vault_key = Some(key);
         self.vault_password = Some(password.into());
         Ok(())
@@ -485,6 +605,8 @@ impl App {
     pub(crate) fn unlock(&mut self, password: String) -> Result<(), String> {
         let (vault, key) = storage::load_vault(&password)?;
         self.profiles = vault.profiles;
+        self.session_folders = vault.session_folders;
+        self.session_folder_ui = Default::default();
         self.vault_keys = vault.keys;
         self.agent.activity.load(vault.agent_audit);
         self.tunnel_profile = vault.openai_tunnel;
@@ -505,12 +627,16 @@ impl App {
             return;
         }
         self.stop_agent();
+        self.transfer_conflicts.clear();
+        self.explorer.folder_draft = None;
         self.dialog = None;
         self.message = None;
         self.keys = KeyManager::default();
         self.forget_unlocked_vault();
         self.agent.activity.clear();
         self.profiles.clear();
+        self.session_folders.clear();
+        self.session_folder_ui = Default::default();
         self.vault_keys.clear();
         self.local_profiles.clear();
         self.forget_ssh_credentials();
@@ -567,13 +693,20 @@ impl App {
             self.new_local();
         }
     }
+    pub(crate) fn focus_file_editor(&mut self) {
+        self.focus_terminal = false;
+        self.bottom_request_focus = false;
+    }
+
     pub(crate) fn focus_terminal_after_dialog(&mut self) {
         self.bottom_request_focus = self.bottom_open && self.bottom_focus;
-        self.focus_terminal = !self.bottom_request_focus && !self.show_keys;
+        self.focus_terminal =
+            !self.bottom_request_focus && !self.show_keys && !self.file_workspace_active();
     }
     fn new_local(&mut self) {
         self.connect(
             Profile {
+                folder: None,
                 name: format!("Terminal {}", self.next_tab),
                 connection: Connection::Local {
                     shell: String::new(),
@@ -623,7 +756,7 @@ impl App {
             self.activate(tab);
             return;
         }
-        if kind == Kind::Ssh {
+        if kind.is_ssh() {
             self.ssh_tabs
                 .insert(tab, ssh_reconnect::SshTab::new(profile.clone()));
         }
@@ -636,7 +769,7 @@ impl App {
     fn start_remote_connection(&mut self, tab: u64, profile: Profile, save: Option<Option<usize>>) {
         let mut host_verification = None;
         let (command, terminal_type) = match &profile.connection {
-            Connection::Ssh { config, terminal } => {
+            Connection::Ssh { config, .. } | Connection::Sftp { config } => {
                 let mut config = config.clone();
                 if config.keepalive == 0 && self.settings.on("ssh_auto_reconnect") {
                     // Older profiles may have keepalives disabled. Probe idle
@@ -655,7 +788,13 @@ impl App {
                     }
                 };
                 host_verification = Some((host, trusted.clone()));
-                (Command::Ssh { config, trusted }, Some(terminal.clone()))
+                (
+                    Command::Ssh { config, trusted },
+                    match &profile.connection {
+                        Connection::Ssh { terminal, .. } => Some(terminal.clone()),
+                        _ => None,
+                    },
+                )
             }
             Connection::Telnet(config) => (Command::Telnet(config.clone()), None),
             Connection::Serial(config) => (Command::Serial(config.clone()), None),
@@ -730,6 +869,48 @@ impl App {
                                 }
                             },
                         );
+                    } else if terminal.kind == Kind::Sftp {
+                        // Prove the server accepts the SFTP subsystem, not just SSH auth.
+                        app.request(
+                            Command::Sftp {
+                                id,
+                                action: crate::backend::RemoteAction::List(".".into()),
+                            },
+                            move |app, result| {
+                                if !app.terminals.iter().any(|term| {
+                                    term.tab == tab && term.endpoint == Some(id) && !term.closed
+                                }) {
+                                    return;
+                                }
+                                match result {
+                                    Ok(BackendReply::Files { path, entries }) => {
+                                        if let Some(term) =
+                                            app.terminals.iter_mut().find(|term| term.tab == tab)
+                                        {
+                                            term.sftp_ready = true;
+                                        }
+                                        if let Some(state) = app.ssh_tabs.get_mut(&tab) {
+                                            state.connected();
+                                        }
+                                        app.remember_profile(profile, save);
+                                        if app.active == Some(tab) {
+                                            app.explorer.accept_initial_listing(id, path, entries);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        app.ssh_transport_closed(
+                                            id,
+                                            &format!("SFTP failed: {error}"),
+                                            false,
+                                        );
+                                        app.fail(error);
+                                    }
+                                    _ => {
+                                        app.ssh_transport_closed(id, "Invalid SFTP listing", false);
+                                    }
+                                }
+                            },
+                        );
                     } else {
                         app.remember_profile(profile, save);
                     }
@@ -750,13 +931,26 @@ impl App {
         }
     }
 
-    fn remember_profile(&mut self, profile: Profile, save: Option<Option<usize>>) {
+    fn remember_profile(&mut self, mut profile: Profile, save: Option<Option<usize>>) {
         if self.locked {
             return;
         }
         match save {
-            Some(Some(index)) if index < self.profiles.len() => self.profiles[index] = profile,
-            Some(_) => self.profiles.push(profile),
+            Some(Some(index)) if index < self.profiles.len() => {
+                // A delayed connection callback must not undo a folder move.
+                profile.folder.clone_from(&self.profiles[index].folder);
+                self.profiles[index] = profile;
+            }
+            Some(_) => {
+                if profile
+                    .folder
+                    .as_ref()
+                    .is_some_and(|name| !self.session_folders.contains(name))
+                {
+                    profile.folder = None;
+                }
+                self.profiles.push(profile);
+            }
             None => return,
         }
         if let Err(error) = self.save_profiles() {
@@ -766,6 +960,20 @@ impl App {
 
     fn activate(&mut self, tab: u64) {
         let old_ssh = self.active_ssh();
+        let sftp = self
+            .terminals
+            .iter()
+            .any(|term| term.tab == tab && term.kind == Kind::Sftp);
+        if !sftp {
+            self.splits.select(self.active, tab);
+        }
+        if self.active != Some(tab) {
+            self.explorer.folder_draft = None;
+            self.explorer.expanded = sftp;
+        }
+        if sftp {
+            self.explorer.remote_active = true;
+        }
         self.active = Some(tab);
         self.show_keys = false;
         self.focus_terminal = true;
@@ -786,6 +994,11 @@ impl App {
             return;
         };
         let mut terminal = self.terminals.remove(index);
+        let remaining_pane = if self.splits.contains(tab) {
+            self.splits.remove(tab)
+        } else {
+            None
+        };
         self.host_trust.remove_tab(tab);
         if let Some(ssh) = self.ssh_tabs.remove(&tab) {
             self.agent.revoke_session(ssh.session_id);
@@ -801,14 +1014,68 @@ impl App {
             drop(self.backend.request(Command::Disconnect(id)));
         }
         if self.active == Some(tab) {
-            self.active = self
-                .terminals
-                .get(index.min(self.terminals.len().saturating_sub(1)))
-                .map(|terminal| terminal.tab);
-            self.focus_terminal = true;
+            self.active = remaining_pane.or_else(|| {
+                self.terminals
+                    .get(index.min(self.terminals.len().saturating_sub(1)))
+                    .map(|terminal| terminal.tab)
+            });
+            if let Some(next) = self.active
+                && !self.active_is_sftp()
+            {
+                self.splits.select(Some(tab), next);
+            }
+            self.explorer.expanded = self.active_is_sftp();
+            if self.active_is_sftp() {
+                self.explorer.remote_active = true;
+            }
+            self.focus_terminal_after_dialog();
             if self.explorer.remote_active {
                 self.activate_remote(self.active_ssh());
             }
+        }
+    }
+
+    pub(crate) fn file_connection_label(&self) -> &'static str {
+        self.terminals
+            .iter()
+            .find(|term| Some(term.tab) == self.active)
+            .map_or("Not connected", |term| {
+                if term.closed {
+                    "Disconnected"
+                } else if term.starting() {
+                    "Connecting…"
+                } else {
+                    "Loading folder..."
+                }
+            })
+    }
+
+    pub(crate) fn active_is_sftp(&self) -> bool {
+        self.terminals
+            .iter()
+            .any(|term| Some(term.tab) == self.active && term.kind == Kind::Sftp)
+    }
+
+    pub(crate) fn file_interaction_allowed(&self) -> bool {
+        !self.locked
+            && self.dialog.is_none()
+            && self.message.is_none()
+            && !self.host_trust.blocking()
+            && !self.agent.blocks_terminal_input()
+    }
+
+    pub(crate) fn file_workspace_active(&self) -> bool {
+        !self.show_keys && (self.explorer.expanded || self.active_is_sftp())
+    }
+
+    pub(crate) fn toggle_file_workspace(&mut self) {
+        self.explorer.folder_draft = None;
+        self.explorer.expanded = !self.explorer.expanded;
+        if self.explorer.expanded {
+            self.explorer.remote_active = true;
+            self.activate_remote(self.active_ssh());
+        } else {
+            self.focus_terminal_after_dialog();
         }
     }
 
@@ -816,7 +1083,10 @@ impl App {
         self.terminals
             .iter()
             .find(|terminal| {
-                Some(terminal.tab) == self.active && terminal.kind == Kind::Ssh && !terminal.closed
+                Some(terminal.tab) == self.active
+                    && terminal.kind.is_ssh()
+                    && !terminal.closed
+                    && (terminal.kind != Kind::Sftp || terminal.sftp_ready)
             })
             .and_then(|terminal| terminal.endpoint)
     }
@@ -832,6 +1102,9 @@ impl App {
     }
 
     fn selected(&mut self) -> Option<&mut Terminal> {
+        if self.file_workspace_active() {
+            return None;
+        }
         if self.bottom_open && self.bottom_focus {
             return self.bottom_shell.as_mut();
         }
@@ -877,8 +1150,10 @@ impl App {
         let import = crate::session_import::read(&path)?;
         let total = import.profiles.len();
         let added = if total > 0 {
-            let (profiles, added) = storage::import_vault_profiles(key, import.profiles)?;
-            self.profiles = profiles;
+            let (library, added) = storage::import_vault_profiles(key, import.profiles)?;
+            self.profiles = library.profiles;
+            self.session_folders = library.folders;
+            self.session_folder_ui = Default::default();
             if added > 0 {
                 self.sessions_sidebar.get_or_insert(220.0);
                 self.filter.clear();
@@ -910,8 +1185,12 @@ impl App {
                 if let Some(terminal) = self.selected() {
                     terminal.copy(context);
                 }
+                self.focus_terminal_after_dialog();
             }
             Action::Paste => {
+                if self.file_workspace_active() {
+                    return;
+                }
                 let text = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text());
                 if let Ok(text) = text
                     && let Some(terminal) = if self.bottom_open && self.bottom_focus {
@@ -930,6 +1209,7 @@ impl App {
                 if let Some(terminal) = self.selected() {
                     terminal.select_all();
                 }
+                self.focus_terminal_after_dialog();
             }
             Action::Clear => {
                 if let Some(terminal) = self.selected() {
@@ -944,12 +1224,14 @@ impl App {
                 self.focus_terminal_after_dialog();
             }
             Action::Explorer => {
+                self.explorer.folder_draft = None;
                 self.sidebar = if self.sidebar.is_some() {
                     None
                 } else {
                     Some(240.0)
                 }
             }
+            Action::FileWorkspace => self.toggle_file_workspace(),
             Action::Sessions => {
                 self.sessions_sidebar = if self.sessions_sidebar.is_some() {
                     None
@@ -958,6 +1240,22 @@ impl App {
                 }
             }
             Action::BottomShell => self.toggle_bottom_shell(),
+            Action::SplitNew(direction) => self.split_new(direction),
+            Action::SinglePane => self.single_pane(),
+            Action::FreeType(_) => {
+                let value = if self.settings.on("free_type") {
+                    "0"
+                } else {
+                    "1"
+                };
+                self.settings.set("free_type", value.into());
+                if self.persist_history
+                    && let Err(error) = storage::save_settings(&[("free_type", value.into())])
+                {
+                    self.fail(error);
+                }
+                self.focus_terminal_after_dialog();
+            }
             Action::Zoom(delta) => {
                 let tab = self.zoom_target();
                 self.zoom(tab, self.zoom_base(tab) + delta);
@@ -1121,13 +1419,12 @@ impl App {
         let options = ui.ctx().options(|options| options.input_options);
         let notches = ui.input_mut(|input| {
             let mut notches = 0.0;
-            let mut consumed = egui::Vec2::ZERO;
-            let page_height = input.viewport_rect().height();
             input.events.retain(|event| {
                 let egui::Event::MouseWheel {
                     unit,
                     delta,
                     modifiers,
+                    ..
                 } = event
                 else {
                     return true;
@@ -1135,29 +1432,12 @@ impl App {
                 if !(modifiers.ctrl || modifiers.mac_cmd) || delta.y == 0.0 {
                     return true;
                 }
-                let mut points = match unit {
-                    egui::MouseWheelUnit::Line => *delta * options.line_scroll_speed,
-                    egui::MouseWheelUnit::Point => *delta,
-                    egui::MouseWheelUnit::Page => *delta * page_height,
-                };
                 notches += match unit {
                     egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => delta.y,
                     egui::MouseWheelUnit::Point => delta.y / options.line_scroll_speed.max(1.0),
                 };
-                // Match egui's raw delta conversion so this wheel event cannot
-                // also scroll the terminal or send arrows to a curses program.
-                let horizontal = modifiers.matches_any(options.horizontal_scroll_modifier);
-                let vertical = modifiers.matches_any(options.vertical_scroll_modifier);
-                if horizontal && !vertical {
-                    points = vec2(points.x + points.y, 0.0);
-                }
-                if vertical && !horizontal {
-                    points = vec2(0.0, points.x + points.y);
-                }
-                consumed += points;
                 false
             });
-            input.raw_scroll_delta -= consumed;
             notches
         });
         if notches != 0.0 {
@@ -1191,6 +1471,10 @@ impl App {
     }
 
     fn request_exit(&mut self, context: &egui::Context) {
+        if self.updater.blocks_exit() {
+            self.fail("Keep RTerm open until the software update finishes.");
+            return;
+        }
         if self.settings.on("confirm_exit")
             && (!self.terminals.is_empty() || self.bottom_shell.is_some())
             && !self.locked
@@ -1202,6 +1486,10 @@ impl App {
     }
 
     pub(crate) fn exit(&mut self, context: &egui::Context) {
+        if self.updater.blocks_exit() {
+            self.fail("Keep RTerm open until the software update finishes.");
+            return;
+        }
         self.stop_agent();
         self.exit_confirmed = true;
         if self.settings.on("clear_on_close") {
@@ -1231,6 +1519,15 @@ impl App {
     }
 
     fn shortcuts(&mut self, context: &egui::Context) {
+        if self.explorer.folder_editing(context) || self.session_folder_ui.editing(context) {
+            return;
+        }
+        if self.file_workspace_active() {
+            if context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::N)) {
+                self.new_local();
+            }
+            return;
+        }
         // Consume every zoom press, including multiple repeats in one frame.
         // Base the first step on the font actually drawn, not the saved size.
         let zooms = context.input_mut(|input| {
@@ -1291,8 +1588,10 @@ mod agent_ui;
 #[cfg(feature = "benchmark")]
 pub(crate) mod benchmark;
 mod host_trust;
+mod known_hosts;
 mod layout;
 mod menu;
 mod sessions;
+mod splits;
 mod ssh_reconnect;
 pub(crate) use sessions::{header_label, icon_slot, top_band};

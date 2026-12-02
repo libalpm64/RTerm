@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ use crate::backend::{Backend, BackendEvent, Events, InputError, next_session_id}
 use crate::{highlight::Highlighter, storage::home_dir};
 
 mod commands;
+mod free_type;
+mod mouse;
 
 pub(crate) fn elapsed_label(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -35,16 +38,37 @@ pub(crate) fn elapsed_label(elapsed: Duration) -> String {
 pub(crate) enum Kind {
     Local,
     Ssh,
+    Sftp,
     Telnet,
     Serial,
 }
 
 impl Kind {
-    pub(crate) const ALL: [Self; 4] = [Self::Local, Self::Ssh, Self::Telnet, Self::Serial];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Local,
+        Self::Ssh,
+        Self::Sftp,
+        Self::Telnet,
+        Self::Serial,
+    ];
+    pub(crate) fn is_ssh(self) -> bool {
+        matches!(self, Self::Ssh | Self::Sftp)
+    }
+    pub(crate) fn icon(self, t: crate::theme::Theme) -> (crate::theme::Icon, Color32) {
+        use crate::theme::Icon;
+        match self {
+            Self::Local => (Icon::Terminal, t.green),
+            Self::Ssh => (Icon::Server, t.blue),
+            Self::Sftp => (Icon::Folder, t.yellow),
+            Self::Telnet => (Icon::Network, t.purple),
+            Self::Serial => (Icon::Plug, Color32::from_rgb(230, 137, 78)),
+        }
+    }
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Local => "Local",
             Self::Ssh => "SSH",
+            Self::Sftp => "SFTP",
             Self::Telnet => "Telnet",
             Self::Serial => "Serial",
         }
@@ -183,6 +207,10 @@ impl EventListener for TerminalEvents {
     }
 }
 
+pub(crate) fn terminal_focus_id() -> egui::Id {
+    egui::Id::unique("rterm-terminal-keyboard-owner")
+}
+
 pub(crate) struct Terminal {
     pub(crate) tab: u64,
     pub(crate) name: String,
@@ -190,6 +218,7 @@ pub(crate) struct Terminal {
     pub(crate) kind: Kind,
     pub(crate) endpoint: Option<u32>,
     pub(crate) closed: bool,
+    pub(crate) sftp_ready: bool,
     local: Option<LocalPty>,
     startup: Option<LocalStartup>,
     queued_local: Option<(String, bool)>,
@@ -208,9 +237,14 @@ pub(crate) struct Terminal {
     scrollback: usize,
     input_line: String,
     pending_input: RefCell<Vec<u8>>,
+    paint_scratch: PaintScratch,
     pending_user_input: Cell<bool>,
     scroll_remainder: f32,
     drag_anchor: Option<egui::Pos2>,
+    cursor_activity: f64,
+    was_focused: bool,
+    free_type: free_type::FreeType,
+    mouse: mouse::Mouse,
 }
 
 #[derive(Clone, Copy)]
@@ -220,6 +254,7 @@ pub(crate) struct TerminalOptions {
     pub(crate) scrollback: usize,
     pub(crate) copy_on_select: bool,
     pub(crate) line_numbers: bool,
+    pub(crate) free_type: bool,
 }
 
 impl Terminal {
@@ -233,6 +268,7 @@ impl Terminal {
             kind,
             endpoint: None,
             closed: false,
+            sftp_ready: false,
             local: None,
             startup: None,
             queued_local: None,
@@ -255,9 +291,14 @@ impl Terminal {
             scrollback: options.scrollback,
             input_line: String::new(),
             pending_input: RefCell::new(Vec::new()),
+            paint_scratch: PaintScratch::default(),
             pending_user_input: Cell::new(false),
             scroll_remainder: 0.0,
             drag_anchor: None,
+            cursor_activity: 0.0,
+            was_focused: false,
+            free_type: Default::default(),
+            mouse: Default::default(),
         }
     }
 
@@ -290,6 +331,7 @@ impl Terminal {
             && (self.startup.is_some()
                 || self.queued_local.is_some()
                 || (self.kind == Kind::Ssh && self.ssh_size.is_none())
+                || (self.kind == Kind::Sftp && !self.sftp_ready)
                 || (self.kind != Kind::Local && self.endpoint.is_none()))
     }
 
@@ -381,6 +423,9 @@ impl Terminal {
         }
         self.finish_shell_command(None);
         self.closed = true;
+        self.sftp_ready = false;
+        self.free_type = Default::default();
+        self.mouse = Default::default();
         self.ssh_size = None;
         self.pending_input.get_mut().clear();
         self.pending_user_input.set(false);
@@ -491,6 +536,9 @@ impl Terminal {
         data: Vec<u8>,
         automatic: bool,
     ) -> Result<(), &'static str> {
+        if self.kind == Kind::Sftp {
+            return Err("SFTP-only session has no shell");
+        }
         if self.closed {
             return Err("The terminal session is closed");
         }
@@ -700,11 +748,13 @@ impl Terminal {
         options: &TerminalOptions,
         highlighter: &Highlighter,
         allow_input: bool,
+        allow_pointer: bool,
+        request_focus: bool,
         preview_font: Option<f32>,
         wallpaper: Option<&crate::background::Wallpaper>,
     ) -> (egui::Response, Vec<String>, Option<String>) {
         let mut error = None;
-        let id = ui.id().with(("terminal", self.tab));
+        let id = ui.scope_id().with(("terminal", self.tab));
         let viewport = rect;
         if let Err(failure) = self.prepare_local(ui, viewport, options, backend) {
             self.mark_closed();
@@ -741,7 +791,19 @@ impl Terminal {
             scrollbar,
             size: visible_size,
         } = layout;
-        let response = ui.interact(rect, id, Sense::click_and_drag());
+        let response = ui.interact(
+            viewport,
+            id,
+            if allow_pointer {
+                if allow_input {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::CLICK | Sense::DRAG
+                }
+            } else {
+                Sense::hover()
+            },
+        );
         let size = committed_size;
         if size != self.size {
             if size.cols != self.size.cols || size.rows != self.size.rows {
@@ -778,15 +840,16 @@ impl Terminal {
             (0usize, 0usize)
         };
         let preview_offset = vec2(first_column as f32 * cell.x, first_row as f32 * cell.y);
-        if allow_input {
-            if (response.clicked() || response.drag_started()) && !response.has_focus() {
-                response.request_focus();
-            }
-            if preview_font.is_none()
+        if allow_pointer && preview_font.is_none() {
+            if !self.application_mouse(ui, &response, rect, cell, backend)
                 && (!fullscreen || self.grid.mode().contains(TermMode::ALT_SCREEN))
             {
-                self.pointer(ui, &response, cell, options.copy_on_select, backend);
+                self.pointer(ui, &response, rect, cell, options, backend);
             }
+        } else {
+            self.mouse.suppress_menu = false;
+            self.free_cancel_drag();
+            self.drag_anchor = None;
         }
         // Paint one continuous image across the pane, including the scroll
         // track. Keep the grid and zoom-preview geometry independent of it.
@@ -797,6 +860,12 @@ impl Terminal {
                     .unwrap_or(Color32::BLACK)
                     == Color32::BLACK
         });
+        if wallpaper.is_none() {
+            let bg = self.grid.colors()[NamedColor::Background]
+                .map(rgb)
+                .unwrap_or(Color32::BLACK);
+            ui.painter().rect_filled(viewport, 0.0, bg);
+        }
         if let Some(wallpaper) = wallpaper {
             let painter = ui.painter().with_clip_rect(viewport);
             painter.rect_filled(viewport, 0.0, Color32::BLACK);
@@ -806,15 +875,29 @@ impl Terminal {
             self.scrollbar(
                 ui,
                 scrollbar,
-                allow_input && preview_font.is_none(),
+                allow_pointer && preview_font.is_none(),
                 wallpaper.is_some(),
             );
         }
+        // Register the terminal and its scrollbar before requesting focus. Egui
+        // can otherwise surrender focus on a click outside the text rectangle
+        // (e.g. a pane header, line-number gutter, or scroll track).
+        if allow_input && (request_focus || response.clicked() || response.drag_started()) {
+            response.request_focus();
+        }
+        let focused = allow_input && response.has_focus();
+        if focused
+            && (!self.was_focused || request_focus || ui.input(|input| !input.events.is_empty()))
+        {
+            self.cursor_activity = ui.input(|input| input.time);
+        }
+        self.was_focused = focused;
         let mut history = Vec::new();
-        if allow_input && response.has_focus() {
+        if focused {
             // The eframe raw-input hook uses this marker to keep terminal
             // navigation out of egui's begin-pass focus traversal.
-            ui.ctx().data_mut(|data| data.insert_temp(id, self.tab));
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(terminal_focus_id(), (id, self.tab)));
             if response.gained_focus() {
                 ui.ctx().request_repaint();
             }
@@ -837,6 +920,8 @@ impl Terminal {
                 - preview_offset;
             ui.output_mut(|output| {
                 output.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Terminal,
+                    should_interrupt_composition: false,
                     rect,
                     cursor_rect: Rect::from_min_size(origin, cell),
                 });
@@ -845,6 +930,23 @@ impl Terminal {
             // Keep the event order, but send all input from this frame together.
             // A burst of Text/IME events must not fill one channel slot per character.
             let mut input_bytes = Vec::new();
+            let mut caret = if options.free_type
+                && self.grid.mode().contains(TermMode::BRACKETED_PASTE)
+                && !self
+                    .grid
+                    .mode()
+                    .intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE)
+            {
+                self.free_type
+                    .caret
+                    .or_else(|| self.editable_line().map(|line| line.caret))
+                    .filter(|&i| {
+                        i <= self.input_line.len() && free_type::plain_text(&self.input_line)
+                    })
+            } else {
+                None
+            };
+            let mut replace_selection = options.free_type && self.grid.selection.is_some();
             for event in events {
                 match event {
                     egui::Event::Copy => {
@@ -852,6 +954,7 @@ impl Terminal {
                             self.copy(ui.ctx());
                         } else if ui.input(|input| input.modifiers.ctrl && !input.modifiers.shift) {
                             self.input_line.clear();
+                            caret = None;
                             input_bytes.push(3);
                         }
                     }
@@ -859,17 +962,46 @@ impl Terminal {
                         if ui.input(|input| input.modifiers.ctrl && !input.modifiers.shift) =>
                     {
                         self.input_line.clear();
+                        caret = None;
                         input_bytes.push(24);
                     }
                     egui::Event::Paste(text) => {
+                        if options.free_type && free_type::plain_text(&text) {
+                            if replace_selection {
+                                caret = self.free_delete_selection(&mut input_bytes).or(caret);
+                                replace_selection = false;
+                            }
+                            if let Some(at) = caret {
+                                self.input_line.insert_str(at, &text);
+                                caret = Some(at + text.len());
+                            } else if self.grid.mode().contains(TermMode::BRACKETED_PASTE) {
+                                self.input_line.push_str(&text);
+                            }
+                            self.input_line
+                                .truncate(self.input_line.floor_char_boundary(4096));
+                            caret = caret.filter(|&at| at <= self.input_line.len());
+                        } else {
+                            caret = None;
+                        }
                         input_bytes.extend(self.paste_bytes(&text));
                     }
                     egui::Event::Text(text) | egui::Event::Ime(egui::ImeEvent::Commit(text))
                         if !text.is_empty() =>
                     {
-                        self.input_line.push_str(&text);
+                        if replace_selection && free_type::plain_text(&text) {
+                            caret = self.free_delete_selection(&mut input_bytes).or(caret);
+                            replace_selection = false;
+                        }
+                        if let Some(at) = caret.filter(|_| free_type::plain_text(&text)) {
+                            self.input_line.insert_str(at, &text);
+                            caret = Some(at + text.len());
+                        } else {
+                            self.input_line.push_str(&text);
+                            caret = None;
+                        }
                         self.input_line
                             .truncate(self.input_line.floor_char_boundary(4096));
+                        caret = caret.filter(|&at| at <= self.input_line.len());
                         input_bytes.extend(text.into_bytes());
                     }
                     egui::Event::Key {
@@ -878,23 +1010,75 @@ impl Terminal {
                         modifiers,
                         ..
                     } => {
-                        if key == Key::Enter && !self.input_line.trim().is_empty() {
+                        if replace_selection
+                            && matches!(key, Key::Backspace | Key::Delete)
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                        {
+                            replace_selection = false;
+                            if let Some(at) = self.free_delete_selection(&mut input_bytes) {
+                                caret = Some(at);
+                                continue;
+                            }
+                        }
+                        if key_bytes(key, modifiers, *self.grid.mode(), self.kind).is_some() {
+                            replace_selection = false;
+                        }
+                        if key == Key::Enter {
                             // Only retain text echoed by the shell. Hidden password input stays out of history.
-                            let point = self.grid.grid().cursor.point;
-                            let row = &self.grid.grid()[point.line];
-                            let visible = (0..point.column.0)
-                                .map(|col| row[Column(col)].c)
-                                .collect::<String>();
-                            if visible.ends_with(&self.input_line) {
-                                history.push(self.input_line.trim().to_owned());
+                            if !self.input_line.trim().is_empty() {
+                                let point = self.grid.grid().cursor.point;
+                                let row = &self.grid.grid()[point.line];
+                                let visible = (0..point.column.0)
+                                    .map(|col| row[Column(col)].c)
+                                    .collect::<String>();
+                                if visible.ends_with(&self.input_line)
+                                    || self.editable_line().is_some()
+                                {
+                                    history.push(self.input_line.trim().to_owned());
+                                }
                             }
                             self.input_line.clear();
-                        } else if key == Key::Backspace {
-                            self.input_line.pop();
+                            caret = None;
+                        } else if key == Key::Backspace && !modifiers.ctrl && !modifiers.alt {
+                            if let Some(at) = caret {
+                                if at > 0 {
+                                    self.input_line.remove(at - 1);
+                                    caret = Some(at - 1);
+                                }
+                            } else {
+                                self.input_line.pop();
+                            }
+                        } else if key == Key::Delete && !modifiers.ctrl && !modifiers.alt {
+                            if let Some(at) = caret
+                                && at < self.input_line.len()
+                            {
+                                self.input_line.remove(at);
+                            }
+                        } else if !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                            caret = caret.map(|at| match key {
+                                Key::ArrowLeft => at.saturating_sub(1),
+                                Key::ArrowRight => (at + 1).min(self.input_line.len()),
+                                Key::Home => 0,
+                                Key::End => self.input_line.len(),
+                                _ => at,
+                            });
+                            if matches!(
+                                key,
+                                Key::Tab | Key::Escape | Key::ArrowUp | Key::ArrowDown | Key::Enter
+                            ) {
+                                caret = None;
+                                if matches!(key, Key::ArrowUp | Key::ArrowDown) {
+                                    self.input_line.clear();
+                                }
+                            }
                         } else if !matches!(key, Key::Space)
                             && (modifiers.ctrl || matches!(key, Key::ArrowUp | Key::ArrowDown))
                         {
                             self.input_line.clear();
+                            caret = None;
+                        } else if modifiers.alt || modifiers.shift {
+                            caret = None;
                         }
                         if let Some(bytes) = key_bytes(key, modifiers, *self.grid.mode(), self.kind)
                         {
@@ -904,13 +1088,33 @@ impl Terminal {
                     _ => {}
                 }
             }
+            self.input_line
+                .truncate(self.input_line.floor_char_boundary(4096));
+            self.free_type.caret = caret.filter(|&at| at <= self.input_line.len());
             if !input_bytes.is_empty() {
                 self.reset_command_selection();
                 self.input(backend, input_bytes, &mut error);
             }
         }
+        // Match the grid's background and current-line band in the margin;
+        // a black gap between the gutter and grid looked like a stray border.
+        let margin = rect.with_min_x(gutter.map_or(viewport.left(), |r| r.right()));
+        let margin = margin.with_max_x(rect.left());
+        let grid = self.grid.grid();
+        if focused && !fullscreen && grid.display_offset() == 0 && !self.closed {
+            let y = rect.top() + grid.cursor.point.line.0 as f32 * cell.y - preview_offset.y;
+            ui.painter().with_clip_rect(margin).rect_filled(
+                Rect::from_min_size(pos2(margin.left(), y), vec2(margin.width(), cell.y)),
+                0.0,
+                if wallpaper.is_some() {
+                    Color32::from_rgba_unmultiplied(21, 21, 29, 140)
+                } else {
+                    super::theme::color(0x15151d)
+                },
+            );
+        }
         if let Some(gutter) = gutter {
-            self.paint_line_numbers(ui, gutter, cell.y, font.size, first_row);
+            self.paint_line_numbers(ui, gutter, cell.y, font.size, first_row, focused);
         } else if !fullscreen {
             let left = rect.left() - 7.0;
             let offset = self.grid.grid().display_offset() as i32;
@@ -920,23 +1124,13 @@ impl Terminal {
                 self.paint_command_mark(ui, area, Line(row as i32 - offset));
             }
         }
-        {
-            ui.painter().rect_filled(
-                Rect::from_min_max(
-                    pos2(gutter.map_or(viewport.left(), |r| r.right()), rect.top()),
-                    pos2(rect.left(), rect.bottom()),
-                ),
-                0.0,
-                Color32::BLACK,
-            );
-        }
         self.paint(
             ui,
             rect,
             cell,
             &font,
             highlighter,
-            response.has_focus() && allow_input,
+            focused,
             preview_offset,
             wallpaper.is_some(),
         );
@@ -954,8 +1148,12 @@ impl Terminal {
         let travel = height - thumb;
         let response = ui.interact(
             rect,
-            ui.id().with(("terminal-scrollbar", self.tab)),
-            Sense::click_and_drag(),
+            ui.scope_id().with(("terminal-scrollbar", self.tab)),
+            if allow_input {
+                Sense::CLICK | Sense::DRAG
+            } else {
+                Sense::hover()
+            },
         );
         if allow_input
             && history > 0
@@ -997,6 +1195,7 @@ impl Terminal {
         row_height: f32,
         font_size: f32,
         first_row: usize,
+        focused: bool,
     ) {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, Color32::BLACK);
@@ -1018,7 +1217,7 @@ impl Terminal {
             if line > cursor && grid[line].is_clear() {
                 continue;
             }
-            if line == cursor && grid.display_offset() == 0 {
+            if focused && line == cursor && grid.display_offset() == 0 {
                 painter.rect_filled(
                     Rect::from_min_size(
                         pos2(rect.left(), rect.top() + y * row_height),
@@ -1040,7 +1239,7 @@ impl Terminal {
                 Align2::RIGHT_CENTER,
                 (first_number + usize::from(row)).to_string(),
                 font.clone(),
-                if line == cursor {
+                if focused && line == cursor {
                     super::theme::color(0xff008f)
                 } else {
                     super::theme::color(0x2b91af)
@@ -1064,15 +1263,19 @@ impl Terminal {
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
+        rect: Rect,
         cell: Vec2,
-        copy_on_select: bool,
+        options: &TerminalOptions,
         backend: &Backend,
     ) {
-        if response.hovered() {
+        let copy_on_select = options.copy_on_select;
+        let free_type = options.free_type && !ui.input(|input| input.modifiers.shift);
+        let over_grid = response.hovered() && ui.rect_contains_pointer(rect);
+        if over_grid {
             // The terminal already has line-based scrolling. Egui's generic
             // easing spreads a wheel notch across several frames and makes SSH
             // scrollback feel delayed even though the history is entirely local.
-            self.scroll_remainder += ui.input(|input| input.raw_scroll_delta.y) / cell.y;
+            self.scroll_remainder += crate::theme::raw_scroll_delta(ui.ctx()).y / cell.y;
             let lines = self.scroll_remainder.trunc() as i32;
             if lines != 0 {
                 let mode = *self.grid.mode();
@@ -1096,34 +1299,38 @@ impl Terminal {
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
+        let size = self.size;
+        let offset = self.grid.grid().display_offset();
         let locate = |position: egui::Pos2| {
-            let delta = position - response.rect.min;
+            let delta = position - rect.min;
             let row = (delta.y / cell.y)
                 .floor()
-                .clamp(0.0, self.size.rows.saturating_sub(1) as f32) as usize;
+                .clamp(0.0, size.rows.saturating_sub(1) as f32) as usize;
             let column = (delta.x / cell.x)
                 .floor()
-                .clamp(0.0, self.size.cols.saturating_sub(1) as f32)
-                as usize;
+                .clamp(0.0, size.cols.saturating_sub(1) as f32) as usize;
             let side = if (delta.x / cell.x).fract() < 0.5 {
                 Side::Left
             } else {
                 Side::Right
             };
             (
-                viewport_to_point(
-                    self.grid.grid().display_offset(),
-                    Point::new(row, Column(column)),
-                ),
+                viewport_to_point(offset, Point::new(row, Column(column))),
                 side,
             )
         };
-        if response.hovered() && ui.input(|input| input.pointer.primary_pressed()) {
+        if over_grid && ui.input(|input| input.pointer.primary_pressed()) {
             self.drag_anchor = response
                 .interact_pointer_pos()
                 .or_else(|| ui.input(|input| input.pointer.press_origin()));
+            if free_type && let Some(pos) = self.drag_anchor {
+                self.free_drag_begin(locate(pos).0);
+            } else {
+                self.free_cancel_drag();
+            }
         }
-        if response.double_clicked() || response.triple_clicked() {
+        if over_grid && (response.double_clicked() || response.triple_clicked()) {
+            self.free_cancel_drag();
             if let Some(position) = response.interact_pointer_pos() {
                 let (point, side) = locate(position);
                 let kind = if response.triple_clicked() {
@@ -1136,7 +1343,11 @@ impl Terminal {
                     self.copy(ui.ctx());
                 }
             }
-        } else if response.dragged_by(egui::PointerButton::Primary) {
+        } else if self.drag_anchor.is_some() && response.dragged_by(egui::PointerButton::Primary) {
+            if free_type && self.free_dragging() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                return;
+            }
             if let Some(position) = response.interact_pointer_pos() {
                 let (point, side) = locate(position);
                 if response.drag_started() || self.grid.selection.is_none() {
@@ -1148,16 +1359,36 @@ impl Terminal {
                     selection.update(point, side);
                 }
             }
-        } else if response.drag_stopped() && copy_on_select {
-            self.copy(ui.ctx());
-        } else if response.clicked() {
-            self.grid.selection = None;
+        } else if response.drag_stopped() {
+            if free_type && self.free_dragging() {
+                if let Some(position) = response
+                    .interact_pointer_pos()
+                    .filter(|pos| rect.contains(*pos))
+                {
+                    let (point, side) = locate(position);
+                    self.free_drag_drop(point, side, backend);
+                }
+                self.free_cancel_drag();
+            } else if self.drag_anchor.is_some() && copy_on_select {
+                self.copy(ui.ctx());
+            }
+            self.drag_anchor = None;
+        } else if response.clicked_by(egui::PointerButton::Primary) {
+            self.drag_anchor = None;
+            self.free_cancel_drag();
+            if over_grid {
+                self.grid.selection = None;
+                if free_type && let Some(position) = response.interact_pointer_pos() {
+                    let (point, side) = locate(position);
+                    self.free_click(point, side, backend);
+                }
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn paint(
-        &self,
+        &mut self,
         ui: &egui::Ui,
         rect: Rect,
         cell: Vec2,
@@ -1186,12 +1417,12 @@ impl Terminal {
         if !wallpaper {
             painter.rect_filled(rect, 0.0, bg);
         }
-        let active_line = if content.display_offset == 0 && !self.fullscreen_layout && !self.closed
-        {
-            Some(content.cursor.point.line)
-        } else {
-            None
-        };
+        let active_line =
+            if focused && content.display_offset == 0 && !self.fullscreen_layout && !self.closed {
+                Some(content.cursor.point.line)
+            } else {
+                None
+            };
         let line_bg = if wallpaper {
             Color32::from_rgba_unmultiplied(21, 21, 29, 140)
         } else {
@@ -1211,7 +1442,7 @@ impl Terminal {
             );
         }
         let blink = self.grid.cursor_style().blinking && focused && !self.closed;
-        let now = ui.input(|input| input.time);
+        let now = (ui.input(|input| input.time) - self.cursor_activity).max(0.0);
         if blink {
             ui.ctx()
                 .request_repaint_after(Duration::from_secs_f64(0.55 - now % 0.55));
@@ -1220,11 +1451,17 @@ impl Terminal {
         // Full-screen applications own their colors; shell semantic rules must
         // not recolor their graphs, counters, and menu text.
         let inspect_text = highlighter.is_active() && !self.fullscreen_layout;
+        let PaintScratch {
+            row_text,
+            offsets,
+            highlights,
+            highlight_colors,
+            run,
+        } = &mut self.paint_scratch;
+        if !inspect_text {
+            highlight_colors.clear();
+        }
         let mut line = None;
-        let mut row_text = String::new();
-        let mut offsets = Vec::new();
-        let mut highlights = Vec::new();
-        let mut run = AsciiRun::default();
         for indexed in content.display_iter {
             if inspect_text && line != Some(indexed.point.line) {
                 line = Some(indexed.point.line);
@@ -1237,11 +1474,14 @@ impl Terminal {
                     row_text.push(cell.c);
                 }
                 let text = row_text.trim_end();
-                highlights = if text.is_empty() {
-                    Vec::new()
-                } else {
-                    highlighter.ranges(text)
-                };
+                highlighter.ranges_into(text, highlights);
+                highlight_colors.clear();
+                highlight_colors.resize(self.size.cols as usize, None);
+                for (range, color) in highlights.iter() {
+                    let start = offsets.partition_point(|offset| *offset < range.start);
+                    let end = offsets.partition_point(|offset| *offset < range.end);
+                    highlight_colors[start..end].fill(Some(*color));
+                }
             }
             let Some(position) = point_to_viewport(content.display_offset, indexed.point) else {
                 continue;
@@ -1261,10 +1501,7 @@ impl Terminal {
                 default_bg,
             );
             if indexed.fg == Color::Named(NamedColor::Foreground)
-                && let Some((_, color)) = highlights
-                    .iter()
-                    .rev()
-                    .find(|(range, _)| range.contains(&offsets[indexed.point.column.0]))
+                && let Some(Some(color)) = highlight_colors.get(indexed.point.column.0)
             {
                 foreground = *color;
             }
@@ -1286,7 +1523,8 @@ impl Terminal {
             let is_cursor = !holding_alternate
                 && indexed.point == content.cursor.point
                 && !self.closed
-                && show_cursor;
+                && show_cursor
+                && content.display_offset == 0;
             if is_cursor && content.cursor.shape == CursorShape::Block && focused {
                 background = cursor_color;
                 foreground = bg;
@@ -1368,7 +1606,7 @@ impl Terminal {
                         painter.rect_stroke(
                             bounds,
                             0.0,
-                            Stroke::new(1.0_f32, cursor_color),
+                            Stroke::new(1.0_f32, cursor_color.gamma_multiply(0.4)),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -1477,6 +1715,15 @@ fn terminal_viewport(
 struct AsciiRun {
     text: String,
     start: Option<(Point, egui::Pos2, Color32, bool)>,
+}
+
+#[derive(Default)]
+struct PaintScratch {
+    row_text: String,
+    offsets: Vec<usize>,
+    highlights: Vec<(Range<usize>, Color32)>,
+    highlight_colors: Vec<Option<Color32>>,
+    run: AsciiRun,
 }
 
 impl AsciiRun {
@@ -1682,446 +1929,5 @@ fn palette_color(index: usize) -> Color32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Instant;
-
-    #[test]
-    fn terminal_keeps_focus_for_tab_and_repeating_arrows() {
-        let context = egui::Context::default();
-        let (backend, _) = Backend::new(&context);
-        let options = TerminalOptions {
-            font: 13.0,
-            cursor: CursorStyle::default(),
-            scrollback: 100,
-            copy_on_select: false,
-            line_numbers: false,
-        };
-        let mut term = Terminal::new(1, "Test".into(), Kind::Local, &options);
-        let (input, receive) = mpsc::sync_channel(128);
-        let (_result, startup) = mpsc::channel();
-        term.startup = Some(LocalStartup {
-            result: startup,
-            input,
-            size: term.size,
-        });
-        term.endpoint = Some(1);
-        let highlighter = Highlighter::new(false, "");
-        let render = |term: &mut Terminal, events: Vec<egui::Event>, focus: bool| {
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = ui.button("Above terminal");
-                        let id = ui.id().with(("terminal", term.tab));
-                        if focus {
-                            ui.memory_mut(|m| m.request_focus(id));
-                        }
-                        let area = Rect::from_min_size(pos2(0.0, 80.0), vec2(600.0, 400.0));
-                        term.show(ui, area, &backend, &options, &highlighter, true, None, None);
-                        let _ = ui.interact(
-                            Rect::from_min_size(pos2(0.0, 490.0), vec2(100.0, 24.0)),
-                            ui.id().with("below"),
-                            Sense::click(),
-                        );
-                    });
-                },
-            );
-        };
-        render(&mut term, vec![], true);
-        render(&mut term, vec![], false);
-        let key = |key, repeat, shift| egui::Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed: true,
-            repeat,
-            modifiers: egui::Modifiers {
-                shift,
-                ..Default::default()
-            },
-        };
-        for (event, expected) in [
-            (key(Key::Tab, false, false), &b"\t"[..]),
-            (key(Key::Tab, false, true), &b"\x1b[Z"[..]),
-            (key(Key::ArrowUp, false, false), &b"\x1b[A"[..]),
-            (key(Key::ArrowUp, true, false), &b"\x1b[A"[..]),
-            (key(Key::ArrowUp, true, false), &b"\x1b[A"[..]),
-            (key(Key::ArrowDown, true, false), &b"\x1b[B"[..]),
-            (key(Key::ArrowLeft, false, false), &b"\x1b[D"[..]),
-            (key(Key::Escape, false, false), &b"\x1b"[..]),
-        ] {
-            render(&mut term, vec![event], false);
-            assert_eq!(receive.try_recv().unwrap_or_default(), expected);
-        }
-    }
-
-    #[test]
-    fn input_bursts_are_batched_and_retried_in_order() {
-        let context = egui::Context::default();
-        let (backend, _) = Backend::new(&context);
-        let options = TerminalOptions {
-            font: 13.0,
-            cursor: CursorStyle::default(),
-            scrollback: 100,
-            copy_on_select: false,
-            line_numbers: false,
-        };
-        let mut term = Terminal::new(1, "Test".into(), Kind::Local, &options);
-        let (input, receive) = mpsc::sync_channel(1);
-        let (_result, startup) = mpsc::channel();
-        input.send(b"existing".to_vec()).unwrap();
-        term.startup = Some(LocalStartup {
-            result: startup,
-            input,
-            size: term.size,
-        });
-        term.endpoint = Some(1);
-        let highlighter = Highlighter::new(false, "");
-        let events = (0..500).map(|_| egui::Event::Text("x".into())).collect();
-        let _ = context.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.memory_mut(|m| m.request_focus(ui.id().with(("terminal", term.tab))));
-                    let (_, _, error) = term.show(
-                        ui,
-                        ui.max_rect(),
-                        &backend,
-                        &options,
-                        &highlighter,
-                        true,
-                        None,
-                        None,
-                    );
-                    assert!(error.is_none());
-                });
-            },
-        );
-        assert_eq!(&*term.pending_input.borrow(), &vec![b'x'; 500]);
-        assert!(term.send(&backend, b"tail\r".to_vec()));
-        assert_eq!(receive.try_recv().unwrap(), b"existing");
-        term.service(&backend, &context, false);
-        let mut expected = vec![b'x'; 500];
-        expected.extend(b"tail\r");
-        assert_eq!(receive.try_recv().unwrap(), expected);
-        assert!(term.pending_input.borrow().is_empty());
-    }
-
-    #[test]
-    fn ascii_runs_match_terminal_cell_pitch() {
-        let context = egui::Context::default();
-        crate::theme::install_fonts(&context);
-        let ascii: String = (b' '..=b'~').map(char::from).collect();
-        for scale in [1.0, 1.25, 1.5, 2.0] {
-            context.set_pixels_per_point(scale);
-            let _ = context.run(egui::RawInput::default(), |ctx| {
-                let pixels_per_point = ctx.pixels_per_point();
-                ctx.fonts_mut(|fonts| {
-                    for size in [10.0, 13.0, 18.0, 26.0] {
-                        let font = FontId::monospace(size);
-                        let pitch = fonts.glyph_width(&font, 'M');
-                        let galley = fonts.layout_no_wrap(ascii.clone(), font, Color32::WHITE);
-                        assert_eq!(galley.rows.len(), 1);
-                        for (column, glyph) in galley.rows[0].glyphs.iter().enumerate() {
-                            let error = (glyph.pos.x - column as f32 * pitch).abs() * pixels_per_point;
-                            assert!(error <= 1.1, "ASCII pitch error {error} at column {column}, font {size}, scale {scale}");
-                        }
-                    }
-                });
-            });
-        }
-    }
-
-    #[test]
-    #[ignore = "manual scrollback CPU profile"]
-    fn scrollback_frame_profile() {
-        let context = egui::Context::default();
-        crate::theme::install_fonts(&context);
-        crate::theme::Theme::dark().apply(&context);
-        let (backend, _) = Backend::new(&context);
-        let options = TerminalOptions {
-            font: 13.0,
-            cursor: CursorStyle::default(),
-            scrollback: 100_000,
-            copy_on_select: false,
-            line_numbers: true,
-        };
-        let highlighter = Highlighter::new(true, "");
-        let mut terminal = Terminal::new(1, "Profile".into(), Kind::Ssh, &options);
-        let render = |terminal: &mut Terminal, scroll: bool| {
-            let start = Instant::now();
-            let output = context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1450.0, 1000.0))),
-                    events: if scroll {
-                        vec![
-                            egui::Event::PointerMoved(pos2(600.0, 400.0)),
-                            egui::Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point,
-                                delta: vec2(0.0, 120.0),
-                                modifiers: egui::Modifiers::NONE,
-                            },
-                        ]
-                    } else {
-                        vec![]
-                    },
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        terminal.show(
-                            ui,
-                            ui.max_rect(),
-                            &backend,
-                            &options,
-                            &highlighter,
-                            true,
-                            None,
-                            None,
-                        );
-                    });
-                },
-            );
-            let shapes = output.shapes.len();
-            let _ = context.tessellate(output.shapes, output.pixels_per_point);
-            (start.elapsed().as_secs_f64() * 1000.0, shapes)
-        };
-        render(&mut terminal, false);
-        let line = b"2026-11-25 12:34:56 INFO ssh connection accepted from 192.0.2.1 /var/log/example.log request completed successfully\r\n";
-        for _ in 0..101_000 {
-            terminal.receive(line);
-        }
-        let mut samples = Vec::new();
-        let mut shapes = 0;
-        for frame in 0..70 {
-            let (ms, count) = render(&mut terminal, true);
-            if frame >= 10 {
-                samples.push(ms);
-                shapes += count;
-            }
-        }
-        assert!(terminal.grid.grid().display_offset() > 0);
-        samples.sort_by(f64::total_cmp);
-        println!(
-            "SCROLL_PROFILE median_ms={:.3} p95_ms={:.3} avg_shapes={} history={} offset={}",
-            samples[samples.len() / 2],
-            samples[samples.len() * 95 / 100],
-            shapes / samples.len(),
-            terminal.grid.grid().history_size(),
-            terminal.grid.grid().display_offset()
-        );
-    }
-
-    #[test]
-    fn zoom_preview_scales_text_without_resizing_grid() {
-        let context = egui::Context::default();
-        crate::theme::install_fonts(&context);
-        let (backend, _) = Backend::new(&context);
-        let mut options = TerminalOptions {
-            font: 13.0,
-            cursor: Default::default(),
-            scrollback: 1000,
-            copy_on_select: false,
-            line_numbers: true,
-        };
-        let highlighter = Highlighter::new(false, "");
-        let mut terminal = Terminal::new(1, "Preview".into(), Kind::Local, &options);
-        let render = |terminal: &mut Terminal, options: &TerminalOptions, preview: Option<f32>| {
-            context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 680.0))),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        terminal.show(
-                            ui,
-                            ui.max_rect(),
-                            &backend,
-                            options,
-                            &highlighter,
-                            false,
-                            preview,
-                            None,
-                        );
-                    });
-                },
-            )
-        };
-        render(&mut terminal, &options, None);
-        terminal.receive(b"RTZ_MARKER\r\nPS> ");
-        let original_size = terminal.size;
-        let original_cursor = terminal.grid.grid().cursor.point;
-        let original_history = terminal.grid.grid().history_size();
-        for font in [14.0, 18.0, 28.0, 8.0, 23.0, 13.0] {
-            let frame = render(&mut terminal, &options, Some(font));
-            assert!(frame.shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "RTZ_MARKER" && text.galley.job.sections[0].format.font_id.size == font)
-            }), "preview must paint the requested font on this frame: {font}");
-            assert_eq!(terminal.size, original_size);
-            assert_eq!(terminal.grid.grid().cursor.point, original_cursor);
-            assert_eq!(terminal.grid.grid().history_size(), original_history);
-        }
-        options.font = 23.0;
-        render(&mut terminal, &options, None);
-        assert_ne!(terminal.size, original_size);
-        assert_eq!(terminal.grid.grid().cursor.point, original_cursor);
-        assert_eq!(terminal.grid.grid().history_size(), original_history);
-    }
-
-    #[test]
-    fn resize_round_trip_preserves_shell_lines() {
-        let context = egui::Context::default();
-        crate::theme::install_fonts(&context);
-        let (backend, _) = Backend::new(&context);
-        let mut options = TerminalOptions {
-            font: 13.0,
-            cursor: Default::default(),
-            scrollback: 1000,
-            copy_on_select: false,
-            line_numbers: true,
-        };
-        let highlighter = Highlighter::new(false, "");
-        let mut terminal = Terminal::new(1, "Resize".into(), Kind::Local, &options);
-        let render = |terminal: &mut Terminal, options: &TerminalOptions| {
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 680.0))),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        terminal.show(
-                            ui,
-                            ui.max_rect(),
-                            &backend,
-                            options,
-                            &highlighter,
-                            false,
-                            None,
-                            None,
-                        );
-                    });
-                },
-            );
-        };
-        render(&mut terminal, &options);
-        terminal.receive(b"\x1b[2J\x1b[3J\x1b[HLocal Terminal\r\nPS C:\\Users\\example> ");
-        let initial =
-            terminal.grid.grid().history_size() as i32 + terminal.grid.grid().cursor.point.line.0;
-        for _ in 0..20 {
-            for font in [32.0, 8.0, 24.0, 13.0] {
-                options.font = font;
-                render(&mut terminal, &options);
-            }
-        }
-        let final_line =
-            terminal.grid.grid().history_size() as i32 + terminal.grid.grid().cursor.point.line.0;
-        assert_eq!(final_line, initial);
-    }
-
-    #[test]
-    fn native_pty_connects_shell_input_and_output() {
-        let context = egui::Context::default();
-        crate::theme::install_fonts(&context);
-        let (backend, mut events) = Backend::new(&context);
-        let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
-        let options = TerminalOptions {
-            font: 13.0,
-            cursor: CursorStyle::default(),
-            scrollback: 100,
-            copy_on_select: false,
-            line_numbers: false,
-        };
-        let mut terminal = Terminal::new(1, "Test".into(), Kind::Local, &options);
-        terminal.queue_local(shell, false);
-        assert!(terminal.endpoint.is_none());
-        let _ = context.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(620.0, 300.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    terminal
-                        .prepare_local(ui, ui.max_rect(), &options, &backend)
-                        .unwrap();
-                });
-            },
-        );
-        assert_ne!(terminal.size, PtySize::default());
-        assert_eq!(terminal.startup.as_ref().unwrap().size, terminal.size);
-        assert_eq!(terminal.grid.grid().history_size(), 0);
-        assert_eq!(terminal.grid.grid().cursor.point.line, Line(0));
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while terminal.starting() {
-            if let Some(result) = terminal.poll_local() {
-                result.unwrap();
-                break;
-            }
-            assert!(Instant::now() < deadline, "PTY startup timed out");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let pty = terminal.local.as_ref().unwrap();
-        let actual = pty.master.get_size().unwrap();
-        assert_eq!(
-            (actual.cols, actual.rows),
-            (terminal.size.cols, terminal.size.rows)
-        );
-        pty.master
-            .resize(PtySize {
-                cols: 100,
-                rows: 35,
-                ..PtySize::default()
-            })
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let mut output = Vec::new();
-        let mut command_sent = false;
-        while Instant::now() < deadline {
-            let event = match events.try_recv() {
-                Ok(event) => event,
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-                Err(_) => break,
-            };
-            match event {
-                BackendEvent::Data { id, data } if terminal.endpoint == Some(id) => {
-                    output.extend_from_slice(&data);
-                    terminal.receive(&data);
-                    // On Windows, ConPTY waits for a cursor-position report before
-                    // launching its shell. Exercise the same parser/reply path as the UI.
-                    terminal.service(&backend, &context, false);
-                    if !command_sent && terminal.grid.grid().cursor.point.column.0 > 0 {
-                        assert!(
-                            terminal.send(&backend, b"echo RTERM_PTY_TEST_RESPONSE\r".to_vec())
-                        );
-                        command_sent = true;
-                    }
-                    // ConPTY may insert OSC title updates between the newline
-                    // and the response. Match the rendered line, not raw bytes
-                    // (nor the echoed command, which contains "echo ").
-                    if command_sent && terminal.visible_line_is("RTERM_PTY_TEST_RESPONSE") {
-                        return;
-                    }
-                }
-                BackendEvent::Closed(id) if terminal.endpoint == Some(id) => break,
-                _ => {}
-            }
-        }
-        panic!(
-            "PTY did not return the marker: {}",
-            String::from_utf8_lossy(&output)
-        );
-    }
-}
+#[path = "../tests/unit/terminal.rs"]
+mod tests;

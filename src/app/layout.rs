@@ -1,5 +1,24 @@
 use super::{menu::terminal_menu, *};
 
+fn contrast_text(background: Color32) -> Color32 {
+    let linear = |channel: u8| {
+        let channel = f32::from(channel) / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(background.r())
+        + 0.7152 * linear(background.g())
+        + 0.0722 * linear(background.b());
+    if luminance > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
 impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let t = self.theme;
@@ -14,6 +33,8 @@ impl App {
         let mut activity = None;
         let mut reconnect = None;
         let mut close_group = None;
+        let mut split = None;
+        let mut hide = None;
         let mut reorder = None;
         let mut add = false;
         let mut child = ui.new_child(
@@ -39,7 +60,7 @@ impl App {
                             ui.allocate_space(vec2((name_width + 50.0).min(233.0), tab_height));
                         let response = ui.interact(
                             tab,
-                            ui.id().with(("session-tab", terminal.tab)),
+                            ui.scope_id().with(("session-tab", terminal.tab)),
                             Sense::click_and_drag(),
                         );
                         let active = self.active == Some(terminal.tab) && !self.show_keys;
@@ -83,28 +104,28 @@ impl App {
                                 Stroke::new(2.0_f32, t.accent.gamma_multiply(selected)),
                             );
                         }
-                        let color = if terminal.closed {
-                            t.dim
-                        } else if terminal.starting() || terminal.endpoint.is_none() {
-                            t.yellow
-                        } else {
-                            match terminal.kind {
-                                Kind::Local => t.green,
-                                Kind::Ssh => t.blue,
-                                Kind::Telnet | Kind::Serial => t.purple,
-                            }
-                        };
-                        {
-                            theme::icon(
-                                ui,
-                                Rect::from_center_size(
-                                    pos2(tab.left() + 12.0, tab.center().y),
-                                    vec2(13.0, 13.0),
-                                ),
-                                Icon::Terminal,
-                                color,
+                        if !active && !self.show_keys && self.splits.contains(terminal.tab) {
+                            ui.painter().hline(
+                                tab.x_range(),
+                                tab.bottom() - 1.0,
+                                Stroke::new(1.0_f32, t.accent.gamma_multiply(0.55)),
                             );
                         }
+                        let (glyph, protocol_color) = terminal.kind.icon(t);
+                        let color = if terminal.closed {
+                            t.dim
+                        } else {
+                            protocol_color
+                        };
+                        theme::icon(
+                            ui,
+                            Rect::from_center_size(
+                                pos2(tab.left() + 12.0, tab.center().y),
+                                vec2(13.0, 13.0),
+                            ),
+                            glyph,
+                            color,
+                        );
                         let title = tab
                             .with_min_x(tab.left() + 24.0)
                             .with_max_x(tab.right() - 22.0);
@@ -155,13 +176,39 @@ impl App {
                                 duplicate = Some(terminal.tab);
                                 ui.close();
                             }
+                            if !self.show_keys
+                                && !self.active_is_sftp()
+                                && terminal.kind != Kind::Sftp
+                                && self.active != Some(terminal.tab)
+                                && !self.splits.contains(terminal.tab)
+                                && self.splits.can_split()
+                                && self.active.is_some()
+                            {
+                                for (label, direction) in [
+                                    ("Split Right", splits::Direction::Right),
+                                    ("Split Down", splits::Direction::Down),
+                                ] {
+                                    if ui.button(crate::i18n::tr(ui, label)).clicked() {
+                                        split = Some((terminal.tab, direction));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            if self.splits.contains(terminal.tab)
+                                && ui
+                                    .button(crate::i18n::tr(ui, "Remove from Split"))
+                                    .clicked()
+                            {
+                                hide = Some(terminal.tab);
+                                ui.close();
+                            }
                             if terminal.kind == Kind::Ssh
                                 && ui.button(crate::i18n::tr(ui, "AI Activity…")).clicked()
                             {
                                 activity = Some(terminal.tab);
                                 ui.close();
                             }
-                            if terminal.kind == Kind::Ssh
+                            if terminal.kind.is_ssh()
                                 && !terminal.starting()
                                 && ui.button(crate::i18n::tr(ui, "Reconnect")).clicked()
                             {
@@ -186,7 +233,7 @@ impl App {
                     if self.keys.open {
                         let (_, rect) = ui.allocate_space(vec2(107.0, tab_height));
                         let response =
-                            ui.interact(rect, ui.id().with("ssh-keys-tab"), Sense::click());
+                            ui.interact(rect, ui.scope_id().with("ssh-keys-tab"), Sense::click());
                         if self.show_keys || response.hovered() {
                             theme::band(ui, rect, t.bg, None);
                         }
@@ -233,7 +280,7 @@ impl App {
                     }
                 });
             });
-        if ui.input(|input| input.pointer.any_released()) {
+        if ui.input(|input| input.pointer.any_released()) && ui.rect_contains_pointer(rect) {
             self.drag_tab = None;
         }
         if let Some((from, to)) = reorder
@@ -246,6 +293,12 @@ impl App {
         }
         if let Some(id) = select {
             self.activate(id);
+        }
+        if let Some((tab, direction)) = split {
+            self.split_existing(tab, direction);
+        }
+        if let Some(tab) = hide {
+            self.hide_pane(tab);
         }
         if let Some(tab) = activity {
             self.open_agent_activity(Some(tab));
@@ -369,7 +422,7 @@ impl App {
                 .find(|item| Some(item.tab) == self.active)
         };
         let state = selected.map_or("Ready", |term| {
-            if term.kind == Kind::Ssh && self.ssh_connection_state(term) == "reconnecting" {
+            if term.kind.is_ssh() && self.ssh_connection_state(term) == "reconnecting" {
                 "Reconnecting..."
             } else if term.starting() {
                 "Connecting…"
@@ -410,9 +463,11 @@ impl App {
             fields.push("SSH Keys".into());
         } else if let Some(term) = selected {
             fields.push(term.name.clone());
-            let (dimensions, cursor) = term.status();
-            fields.push(cursor);
-            fields.push(dimensions);
+            if !self.file_workspace_active() {
+                let (dimensions, cursor) = term.status();
+                fields.push(cursor);
+                fields.push(dimensions);
+            }
             fields.push(format!("{} Mode", term.kind.title()));
         }
         for field in fields {
@@ -451,7 +506,11 @@ impl App {
             Stroke::new(1.0_f32, t.border),
         );
         let tab = header.with_max_x(header.left() + 90.0);
-        let response = ui.interact(tab, ui.id().with("bottom-shell-toggle"), Sense::click());
+        let response = ui.interact(
+            tab,
+            ui.scope_id().with("bottom-shell-toggle"),
+            Sense::click(),
+        );
         if self.bottom_open || response.hovered() {
             theme::band(ui, tab, t.hover, None);
         }
@@ -484,23 +543,26 @@ impl App {
             return;
         }
         let body = rect.with_min_y(header.bottom());
-        if let Some(tab) = self.bottom_shell.as_ref().map(|term| term.tab) {
-            self.wheel_zoom(ui, body, tab);
-        }
         let input = self.dialog.is_none()
             && self.message.is_none()
             && !self.host_trust.blocking()
+            && !self.agent.blocks_terminal_input()
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
+        if input && let Some(tab) = self.bottom_shell.as_ref().map(|term| term.tab) {
+            self.wheel_zoom(ui, body, tab);
+        }
         let options = self.bottom_options();
         let preview = self
             .bottom_shell
             .as_ref()
             .and_then(|term| self.zoom_preview(term.tab));
         if let Some(term) = &mut self.bottom_shell {
-            if self.bottom_request_focus && input {
-                ui.memory_mut(|memory| memory.request_focus(ui.id().with(("terminal", term.tab))));
+            let request_focus = self.bottom_request_focus && input;
+            if request_focus {
                 self.bottom_request_focus = false;
+                self.bottom_focus = true;
+                self.focus_terminal = false;
             } else if self.bottom_request_focus && self.dialog.is_none() && self.message.is_none() {
                 // egui retains the just-closed modal layer for one more frame.
                 // Do not consume a focus request until the workspace can interact.
@@ -512,18 +574,18 @@ impl App {
                 &self.backend,
                 &options,
                 &self.highlighter,
+                input && self.bottom_focus,
                 input,
+                request_focus,
                 preview,
                 None, // Wallpaper is exclusive to the main terminal tabs.
             );
-            if response.has_focus() || response.clicked() {
-                self.bottom_focus = true;
-            }
+            let action = terminal_menu(term.context_menu(&response), t);
             self.remember_history(history);
             if let Some(error) = error {
                 self.fail(error);
             }
-            if let Some(action) = terminal_menu(egui::Popup::context_menu(&response), t) {
+            if let Some(action) = action {
                 self.bottom_focus = true;
                 self.run_action(action, ui.ctx());
             }
@@ -531,26 +593,167 @@ impl App {
     }
 
     fn center(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let tabs = top_band(rect, 23.0);
-        self.tab_bar(ui, tabs);
+        let body = if self.file_workspace_active() && self.explorer.expanded {
+            rect
+        } else {
+            let tabs = top_band(rect, 23.0);
+            self.tab_bar(ui, tabs);
+            rect.with_min_y(tabs.bottom())
+        };
         if self.show_keys {
-            self.key_panel(ui, rect.with_min_y(tabs.bottom()));
+            if ui.input(|input| input.pointer.any_released()) {
+                self.drag_tab = None;
+            }
+            self.key_panel(ui, body);
 
             return;
         }
-        let toolbar = top_band(rect.with_min_y(tabs.bottom()), 22.0);
+        if self.file_workspace_active() {
+            self.focus_terminal = false;
+            self.drag_tab = None;
+            let queue_bar = body.with_min_y((body.bottom() - 26.0).max(body.top()));
+            let workspace = body.with_max_y(queue_bar.top());
+            let max_height = (workspace.height() * 0.68).max(0.0);
+            let min_height = 96.0_f32.min(max_height);
+            let queue_height = self.transfer_queue_height.clamp(min_height, max_height);
+            let reserve = if self.transfer_queue_open {
+                queue_height
+            } else {
+                0.0
+            };
+            let divider_height = if reserve > 0.0 {
+                6.0_f32.min(workspace.height() - reserve)
+            } else {
+                0.0
+            };
+            let files = workspace.with_max_y(workspace.bottom() - reserve - divider_height);
+            self.explorer_workspace(ui, files);
+            if reserve > 0.0 {
+                let divider = workspace
+                    .with_min_y(files.bottom())
+                    .with_max_y(files.bottom() + divider_height);
+                let response = ui
+                    .interact(
+                        divider,
+                        ui.scope_id().with("transfer-queue-divider"),
+                        Sense::drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                    .on_hover_text(crate::i18n::tr(ui, "Drag to resize transfer queue"));
+                theme::band(
+                    ui,
+                    divider,
+                    if response.hovered() || response.dragged() {
+                        self.theme.accent
+                    } else {
+                        self.theme.bg
+                    },
+                    None,
+                );
+                ui.painter().hline(
+                    (divider.center().x - 20.0)..=(divider.center().x + 20.0),
+                    divider.center().y,
+                    Stroke::new(1.0_f32, self.theme.muted),
+                );
+                if response.dragged() {
+                    self.transfer_queue_height =
+                        (queue_height - response.drag_delta().y).clamp(min_height, max_height);
+                    ui.ctx().request_repaint();
+                }
+                self.transfer_queue(ui, workspace.with_min_y(divider.bottom()));
+            } else if !self.transfer_queue_open {
+                // Float above the file-list footer, never reserve space for transfers.
+                self.transfer_overlay(
+                    ui,
+                    files.with_max_y((files.bottom() - 24.0).max(files.top())),
+                );
+            }
+            self.transfer_queue_bar(ui, queue_bar);
+            return;
+        }
+        let toolbar = top_band(body, 22.0);
         self.toolbar(ui, toolbar);
         let body = rect.with_min_y(toolbar.bottom());
-        if let Some(tab) = self.active {
-            self.wheel_zoom(ui, body, tab);
+        let input = self.dialog.is_none()
+            && self.message.is_none()
+            && !self.host_trust.blocking()
+            && !self.agent.blocks_terminal_input()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
+        let mut panes = self.splits.layout(ui, body, self.active, self.theme, input);
+        if self.splits.divider_interacted {
+            self.focus_terminal_after_dialog();
+        }
+        // A tab dropped on an existing pane replaces it, or swaps the two
+        // visible sessions. Neither case creates another transport.
+        if ui.input(|input| input.pointer.any_released())
+            && let Some(tab) = self.drag_tab.take()
+            && input
+            && self
+                .terminals
+                .iter()
+                .any(|term| term.tab == tab && term.kind != Kind::Sftp)
+            && let Some(&(target, _)) = panes
+                .iter()
+                .find(|(_, rect)| ui.rect_contains_pointer(*rect))
+        {
+            let swap = self.splits.contains(tab);
+            self.splits.place(target, tab);
+            self.activate(tab);
+            for (id, _) in &mut panes {
+                if *id == target {
+                    *id = tab;
+                } else if swap && *id == tab {
+                    *id = target;
+                }
+            }
+        }
+        let split = panes.len() > 1;
+        let header = |rect: Rect| top_band(rect, 22.0);
+        let hide_button = |rect: Rect| {
+            let bar = header(rect);
+            Rect::from_min_size(
+                pos2(bar.right() - 24.0, bar.top()),
+                vec2(24.0, bar.height()),
+            )
+        };
+        let terminal_rect = |rect: Rect| {
+            if split {
+                rect.with_min_y(header(rect).bottom())
+            } else {
+                rect
+            }
+        };
+        // Decide the keyboard owner before drawing any terminal. In particular,
+        // a click and text arriving in one frame must not be handled by two PTYs.
+        if input
+            && ui.input(|input| input.pointer.any_pressed() || input.pointer.any_click())
+            && let Some(&(tab, _)) = panes.iter().find(|(_, rect)| {
+                ui.rect_contains_pointer(*rect)
+                    && !(split && ui.rect_contains_pointer(hide_button(*rect)))
+            })
+        {
+            self.activate(tab);
+        }
+        if input {
+            for &(tab, rect) in &panes {
+                if ui.rect_contains_pointer(terminal_rect(rect)) {
+                    self.wheel_zoom(ui, terminal_rect(rect), tab);
+                    break;
+                }
+            }
         }
         let options = self.settings.terminal();
         let mut startup_failure = None;
-        // All queued local tabs share the measured main pane dimensions, even
-        // when the user switches to another tab before a shell starts.
+        // Start queued transports at the actual pane size. Hidden tabs still
+        // start at the normal workspace size, as before.
         for term in &mut self.terminals {
-            term.prepare_remote(ui, body, &options);
-            if let Err(error) = term.prepare_local(ui, body, &options, &self.backend) {
+            let bounds = panes
+                .iter()
+                .find(|(tab, _)| *tab == term.tab)
+                .map_or(body, |(_, rect)| terminal_rect(*rect));
+            term.prepare_remote(ui, bounds, &options);
+            if let Err(error) = term.prepare_local(ui, bounds, &options, &self.backend) {
                 term.mark_closed();
                 term.receive(format!("Could not start the shell: {error}\r\n").as_bytes());
                 self.local_profiles.remove(&term.tab);
@@ -560,60 +763,127 @@ impl App {
         if let Some(error) = startup_failure {
             self.fail(error);
         }
-        if let Some(index) = self
-            .terminals
-            .iter()
-            .position(|item| Some(item.tab) == self.active)
-        {
-            let options = self.settings.terminal();
-            let input = self.dialog.is_none()
-                && self.message.is_none()
-                && !self.host_trust.blocking()
-                && !egui::Popup::is_any_open(ui.ctx())
-                && ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
-            if self.focus_terminal && input {
-                ui.memory_mut(|memory| {
-                    memory.request_focus(ui.id().with(("terminal", self.terminals[index].tab)))
-                });
+        if !panes.is_empty() {
+            let input = input && self.message.is_none();
+            let request_focus = self.focus_terminal && input && self.active.is_some();
+            if request_focus {
                 self.focus_terminal = false;
                 self.bottom_focus = false;
             } else if self.focus_terminal && self.dialog.is_none() && self.message.is_none() {
                 ui.ctx().request_repaint();
             }
-            let preview = self.zoom_preview(self.terminals[index].tab);
-            let (response, history, error) = self.terminals[index].show(
-                ui,
-                body,
-                &self.backend,
-                &options,
-                &self.highlighter,
-                input,
-                preview,
-                self.wallpaper.as_ref(),
-            );
-            if self.terminals[index].kind != Kind::Local
-                && self.terminals[index].endpoint.is_none()
-                && self.terminals[index].starting()
-            {
-                // A fixed-size UI label is independent of terminal zoom and
-                // never enters the grid or the saved command history.
-                theme::label(
+            let keyboard_owner = self.active.filter(|_| !self.bottom_focus);
+            let mut action = None;
+            let mut hide = None;
+            let clip = ui.clip_rect();
+            for (tab, pane) in panes {
+                let Some(index) = self.terminals.iter().position(|term| term.tab == tab) else {
+                    continue;
+                };
+                ui.set_clip_rect(clip.intersect(pane));
+                let bounds = terminal_rect(pane);
+                if split {
+                    let bar = header(pane);
+                    let focused = self.active == Some(tab) && !self.bottom_focus;
+                    theme::band(
+                        ui,
+                        bar,
+                        if focused {
+                            self.theme.hover
+                        } else {
+                            self.theme.bar
+                        },
+                        Some(self.theme.border),
+                    );
+                    if focused {
+                        ui.painter().hline(
+                            bar.x_range(),
+                            bar.top() + 0.5,
+                            Stroke::new(2.0_f32, self.theme.accent),
+                        );
+                    }
+                    let name =
+                        crate::agent_upload::literal_text(self.terminals[index].name.as_bytes());
+                    theme::label(
+                        ui,
+                        bar.with_min_x(bar.left() + 8.0)
+                            .with_max_x(bar.right() - 26.0),
+                        &name,
+                        self.theme.chrome_font(11.0),
+                        if focused {
+                            self.theme.text
+                        } else {
+                            self.theme.muted
+                        },
+                        Align2::LEFT_CENTER,
+                    );
+                    let button = hide_button(pane);
+                    if input {
+                        let response = ui
+                            .push_id(("hide-pane", tab), |ui| {
+                                theme::icon_button(
+                                    ui,
+                                    button,
+                                    "Remove from Split",
+                                    Icon::Close,
+                                    self.theme,
+                                )
+                            })
+                            .inner;
+                        if response.clicked() {
+                            hide = Some(tab);
+                        }
+                    } else {
+                        theme::icon(
+                            ui,
+                            Rect::from_center_size(button.center(), vec2(14.0, 14.0)),
+                            Icon::Close,
+                            self.theme.dim,
+                        );
+                    }
+                }
+                let preview = self.zoom_preview(tab);
+                let (response, history, error) = self.terminals[index].show(
                     ui,
-                    Rect::from_center_size(body.center(), vec2(body.width(), 24.0)),
-                    crate::i18n::tr(ui, "Connecting…"),
-                    self.theme.chrome_font(12.0),
-                    self.theme.muted,
-                    Align2::CENTER_CENTER,
+                    bounds,
+                    &self.backend,
+                    &options,
+                    &self.highlighter,
+                    input && self.message.is_none() && keyboard_owner == Some(tab),
+                    input && self.message.is_none(),
+                    request_focus && keyboard_owner == Some(tab),
+                    preview,
+                    self.wallpaper.as_ref(),
                 );
+                if self.terminals[index].kind != Kind::Local
+                    && self.terminals[index].endpoint.is_none()
+                    && self.terminals[index].starting()
+                {
+                    theme::label(
+                        ui,
+                        Rect::from_center_size(bounds.center(), vec2(bounds.width(), 24.0)),
+                        crate::i18n::tr(ui, "Connecting…"),
+                        self.theme.chrome_font(12.0),
+                        self.theme.muted,
+                        Align2::CENTER_CENTER,
+                    );
+                }
+                ui.set_clip_rect(clip);
+                self.remember_history(history);
+                if let Some(error) = error {
+                    self.fail(error);
+                }
+                if self.active == Some(tab)
+                    && let Some(selected) =
+                        terminal_menu(self.terminals[index].context_menu(&response), self.theme)
+                {
+                    action = Some(selected);
+                }
             }
-            if response.has_focus() || response.clicked() {
-                self.bottom_focus = false;
+            if let Some(tab) = hide {
+                self.hide_pane(tab);
             }
-            self.remember_history(history);
-            if let Some(error) = error {
-                self.fail(error);
-            }
-            if let Some(action) = terminal_menu(egui::Popup::context_menu(&response), self.theme) {
+            if let Some(action) = action {
                 self.bottom_focus = false;
                 self.run_action(action, ui.ctx());
             }
@@ -726,8 +996,12 @@ impl App {
                 theme::icon(
                     ui,
                     icon,
-                    Icon::Terminal,
-                    if terminal.closed { t.dim } else { t.muted },
+                    terminal.kind.icon(t).0,
+                    if terminal.closed {
+                        t.dim
+                    } else {
+                        terminal.kind.icon(t).1
+                    },
                 );
                 theme::label(
                     ui,
@@ -747,48 +1021,321 @@ impl App {
         }
     }
 
+    fn transfer_queue_bar(&mut self, ui: &mut egui::Ui, bounds: Rect) {
+        let t = self.theme;
+        theme::band(ui, bounds, t.bar, Some(t.border));
+        let arrow = if self.transfer_queue_open {
+            "▼"
+        } else {
+            "▲"
+        };
+        let caption = format!("{arrow}  {}", crate::i18n::tr(ui, "Transfer queue"));
+        let font = t.chrome_font(11.0);
+        let toggle_width =
+            (theme::text_width(ui, &caption, font.clone()) + 24.0).min(bounds.width());
+        let toggle = bounds.with_max_x(bounds.left() + toggle_width);
+        let response = ui
+            .interact(
+                toggle,
+                ui.scope_id().with("transfer-queue-toggle"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.hovered() {
+            theme::band(ui, toggle, t.hover, None);
+        }
+        theme::label(
+            ui,
+            toggle,
+            &caption,
+            font.clone(),
+            t.text,
+            Align2::CENTER_CENTER,
+        );
+        if response
+            .on_hover_text(crate::i18n::tr(
+                ui,
+                if self.transfer_queue_open {
+                    "Hide transfer queue"
+                } else {
+                    "Show transfer queue"
+                },
+            ))
+            .clicked()
+        {
+            self.transfer_queue_open = !self.transfer_queue_open;
+            ui.ctx().request_repaint();
+        }
+        let rest = bounds.with_min_x(toggle.right());
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("queue-filter-buttons")
+                .max_rect(rest),
+        );
+        child.set_clip_rect(rest);
+        egui::ScrollArea::horizontal()
+            .id_salt("queue-filter-scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (filter, label) in TransferFilter::OPTIONS {
+                        let count = self
+                            .transfers
+                            .values()
+                            .filter(|row| filter.matches(row))
+                            .count();
+                        let label = format!("{count} {}", crate::i18n::tr(ui, label));
+                        let selected = self.transfer_queue_open && self.transfer_filter == filter;
+                        let color = if filter == TransferFilter::Failed && count > 0 {
+                            t.red
+                        } else {
+                            t.text
+                        };
+                        let width = theme::text_width(ui, &label, font.clone()) + 18.0;
+                        let response = ui.add_sized(
+                            [width, 24.0],
+                            egui::Button::new(
+                                egui::RichText::new(label).font(font.clone()).color(color),
+                            )
+                            .selected(selected)
+                            .fill(if selected {
+                                t.hover
+                            } else {
+                                t.bar
+                            }),
+                        );
+                        if response.clicked() {
+                            self.transfer_filter = filter;
+                            self.transfer_queue_open = true;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+            });
+    }
+
+    fn transfer_queue(&mut self, ui: &mut egui::Ui, bounds: Rect) {
+        let t = self.theme;
+        theme::band(ui, bounds, t.panel, Some(t.border));
+        let header = top_band(bounds, 26.0);
+        theme::band(ui, header, t.bar, Some(t.border));
+        theme::label(
+            ui,
+            header
+                .with_min_x(header.left() + 8.0)
+                .with_max_x((header.right() - 64.0).max(header.left())),
+            crate::i18n::tr(ui, "Transfer queue"),
+            t.chrome_font(11.0),
+            t.text,
+            Align2::LEFT_CENTER,
+        );
+        if theme::icon_button(ui, icon_slot(header, 0), "Close", Icon::Close, t).clicked() {
+            self.transfer_queue_open = false;
+            ui.ctx().request_repaint();
+        }
+        if theme::icon_button(
+            ui,
+            icon_slot(header, 1).translate(vec2(-6.0, 0.0)),
+            "Clear completed transfers",
+            Icon::Trash,
+            t,
+        )
+        .clicked()
+        {
+            self.transfers.retain(|_, row| row.expires.is_none());
+        }
+        let body = bounds
+            .with_min_y(header.bottom().min(bounds.bottom()))
+            .shrink2(vec2(8.0, 0.0));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("transfer-queue-list")
+                .max_rect(body),
+        );
+        child.set_clip_rect(body);
+        let mut rows: Vec<_> = self
+            .transfers
+            .iter()
+            .filter(|(_, row)| self.transfer_filter.matches(row))
+            .collect();
+        rows.sort_by_key(|(_, row)| row.expires);
+        egui::ScrollArea::vertical()
+            .max_height(body.height())
+            .show(&mut child, |ui| {
+                if rows.is_empty() {
+                    ui.label(crate::i18n::tr(ui, "No matching transfers"));
+                }
+                for (key, row) in rows {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let (state, color) = if row.error {
+                            ("Failed", t.red)
+                        } else if row.text.starts_with("Skipped ") {
+                            ("Skipped", t.muted)
+                        } else if row.expires.is_some() {
+                            ("Finished", t.green)
+                        } else if row.text.starts_with("Queued ") {
+                            ("Queued", t.muted)
+                        } else if row.text.starts_with("Waiting ") {
+                            ("Waiting", t.yellow)
+                        } else {
+                            ("Active", t.accent)
+                        };
+                        let direction = if key.contains(":download:") {
+                            "Download"
+                        } else {
+                            "Upload"
+                        };
+                        ui.add_sized(
+                            [80.0, 20.0],
+                            egui::Label::new(crate::i18n::tr(ui, direction)),
+                        );
+                        ui.add_sized(
+                            [82.0, 20.0],
+                            egui::Label::new(
+                                egui::RichText::new(crate::i18n::tr(ui, state)).color(color),
+                            ),
+                        );
+                        let (track, _) = ui.allocate_exact_size(vec2(105.0, 16.0), Sense::hover());
+                        ui.painter().rect_filled(track, 2.0, t.hover);
+                        let fraction = (row.percent / 100.0).clamp(0.0, 1.0);
+                        let filled = track.with_max_x(track.left() + track.width() * fraction);
+                        if fraction > 0.0 {
+                            ui.painter().rect_filled(filled, 2.0, color);
+                        }
+                        ui.painter().rect_stroke(
+                            track,
+                            2.0,
+                            Stroke::new(1.0_f32, t.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        // Use the same centered galley across both halves of
+                        // the progress bar, with contrasting text on each.
+                        let painter = ui.painter();
+                        let galley = painter.layout_no_wrap(
+                            format!("{:.0}%", row.percent),
+                            t.chrome_font(10.0),
+                            t.text,
+                        );
+                        let position = Align2::CENTER_CENTER
+                            .align_size_within_rect(galley.size(), track)
+                            .min;
+                        let unfilled = track.with_min_x(filled.right());
+                        if unfilled.width() > 0.0 {
+                            painter
+                                .with_clip_rect(unfilled)
+                                .galley_with_override_text_color(
+                                    position,
+                                    galley.clone(),
+                                    contrast_text(t.hover),
+                                );
+                        }
+                        if filled.width() > 0.0 {
+                            painter
+                                .with_clip_rect(filled)
+                                .galley_with_override_text_color(
+                                    position,
+                                    galley,
+                                    contrast_text(color),
+                                );
+                        }
+                        let speed = row.rate_bps.map_or_else(
+                            || "—".into(),
+                            |rate| format!("{}/s", crate::backend::transfer_bytes(rate)),
+                        );
+                        ui.add_sized(
+                            [100.0, 20.0],
+                            egui::Label::new(egui::RichText::new(speed).color(t.muted)),
+                        );
+                        ui.add(egui::Label::new(&row.text).truncate())
+                            .on_hover_text(&row.text);
+                    });
+                }
+            });
+    }
+
     fn transfer_overlay(&self, ui: &mut egui::Ui, body: Rect) {
+        let now = Instant::now();
+        let visible: Vec<_> = self
+            .transfers
+            .values()
+            .filter(|transfer| transfer.expires.is_none_or(|time| time > now))
+            .take(5)
+            .collect();
+        if visible.is_empty() || body.width() < 80.0 || body.height() < 62.0 {
+            return;
+        }
         let width = (body.width() - 20.0).min(330.0);
-        let height = (self.transfers.len().min(5) as f32) * 38.0 + 14.0;
+        let height =
+            (visible.len().min(((body.height() - 24.0) / 38.0) as usize) as f32) * 38.0 + 14.0;
+        if height < 52.0 {
+            return;
+        }
         let area = Rect::from_min_size(
             pos2(body.right() - width - 10.0, body.bottom() - height - 10.0),
             vec2(width, height),
         );
-        ui.painter().rect(
-            area,
-            0.0,
-            self.theme.panel,
-            Stroke::new(1.0_f32, self.theme.border),
-            egui::StrokeKind::Inside,
-        );
-        for (index, transfer) in self.transfers.values().take(5).enumerate() {
-            let line = Rect::from_min_size(
-                area.min + vec2(9.0, 6.0 + index as f32 * 38.0),
-                vec2(width - 18.0, 22.0),
-            );
-            let color = if transfer.error {
-                self.theme.red
-            } else {
-                self.theme.accent
-            };
-            theme::label(
-                ui,
-                line,
-                &transfer.text,
-                self.theme.chrome_font(11.0),
-                self.theme.text,
-                Align2::LEFT_CENTER,
-            );
-            let track = Rect::from_min_size(line.left_bottom(), vec2(line.width(), 4.0));
-            ui.painter().rect_filled(track, 0.0, self.theme.hover);
-            ui.painter().rect_filled(
-                track.with_max_x(
-                    track.left() + track.width() * transfer.percent.clamp(0.0, 100.0) / 100.0,
-                ),
-                0.0,
-                color,
-            );
-        }
+        egui::Area::new(ui.scope_id().with("transfer-card"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(area.min)
+            .default_size(area.size())
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_min_size(area.size());
+                ui.set_max_size(area.size());
+                ui.set_clip_rect(area);
+                ui.painter().rect(
+                    area,
+                    0.0,
+                    self.theme.panel,
+                    Stroke::new(1.0_f32, self.theme.border),
+                    egui::StrokeKind::Inside,
+                );
+                for (index, transfer) in visible
+                    .into_iter()
+                    .take(((height - 14.0) / 38.0) as usize)
+                    .enumerate()
+                {
+                    let line = Rect::from_min_size(
+                        area.min + vec2(9.0, 6.0 + index as f32 * 38.0),
+                        vec2(width - 18.0, 22.0),
+                    );
+                    let color = if transfer.error {
+                        self.theme.red
+                    } else {
+                        self.theme.accent
+                    };
+                    let label = if let Some(rate) = transfer.rate_bps {
+                        format!(
+                            "{}/s  ·  {}",
+                            crate::backend::transfer_bytes(rate),
+                            transfer.text
+                        )
+                    } else {
+                        transfer.text.clone()
+                    };
+                    theme::label(
+                        ui,
+                        line,
+                        &label,
+                        self.theme.chrome_font(11.0),
+                        self.theme.text,
+                        Align2::LEFT_CENTER,
+                    );
+                    let track = Rect::from_min_size(line.left_bottom(), vec2(line.width(), 4.0));
+                    ui.painter().rect_filled(track, 0.0, self.theme.hover);
+                    ui.painter().rect_filled(
+                        track.with_max_x(
+                            track.left()
+                                + track.width() * transfer.percent.clamp(0.0, 100.0) / 100.0,
+                        ),
+                        0.0,
+                        color,
+                    );
+                }
+            });
     }
 }
 
@@ -796,6 +1343,7 @@ impl App {
     fn capture_terminal_navigation(&mut self, context: &egui::Context, raw: &mut egui::RawInput) {
         self.terminal_navigation.clear();
         if !raw.focused
+            || self.file_workspace_active()
             || self.locked
             || self.dialog.is_some()
             || self.message.is_some()
@@ -809,12 +1357,16 @@ impl App {
         {
             return;
         }
-        let tab = context
-            .memory(|memory| memory.focused())
-            .and_then(|id| context.data(|data| data.get_temp::<u64>(id)));
+        let tab = context.memory(|memory| memory.focused()).and_then(|id| {
+            context
+                .data(|data| data.get_temp::<(egui::Id, u64)>(crate::terminal::terminal_focus_id()))
+                .filter(|(owner, _)| *owner == id)
+                .map(|(_, tab)| tab)
+        });
         let valid = tab.is_some_and(|tab| {
-            (!self.show_keys && self.active == Some(tab))
+            (!self.show_keys && !self.bottom_focus && self.active == Some(tab))
                 || (self.bottom_open
+                    && self.bottom_focus
                     && self
                         .bottom_shell
                         .as_ref()
@@ -823,7 +1375,7 @@ impl App {
         if !valid {
             return;
         }
-        // egui processes focus navigation before App::update, including Escape
+        // egui processes focus navigation before App::ui, including Escape
         // surrendering focus and Tab moving to a different widget. Stash only
         // terminal navigation events and restore them in original order after
         // begin_pass. This also works on the very first focused frame, when
@@ -861,45 +1413,100 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn raw_input_hook(&mut self, context: &egui::Context, raw: &mut egui::RawInput) {
-        self.capture_terminal_navigation(context, raw);
-    }
-
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
-        self.restore_terminal_navigation(context);
+impl App {
+    fn service_backend_and_agent(&mut self, context: &egui::Context) {
+        self.last_service = Instant::now();
         self.poll(context);
         self.poll_agent(context);
-        if context.input(|input| input.viewport().close_requested()) && !self.exit_confirmed {
-            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.request_exit(context);
-        }
-        if context.input(|input| !input.events.is_empty()) {
-            self.last_activity = Instant::now();
-        }
+    }
+
+    // Keep inactivity-based revocation independent of drawing and enforce it
+    // before servicing any queued request, not after accepting that request.
+    fn enforce_idle_lock(&mut self, context: &egui::Context) -> Option<Instant> {
         let timeout = self
             .settings
             .get("lock_timeout")
             .parse::<u64>()
             .unwrap_or(0);
-        if timeout > 0 && !self.locked && self.settings.on("vault_enabled") {
-            if self.last_activity.elapsed() >= Duration::from_secs(timeout.saturating_mul(60)) {
-                self.lock();
-            } else {
-                context.request_repaint_after(Duration::from_secs(1));
+        if timeout == 0 || self.locked || !self.settings.on("vault_enabled") {
+            return None;
+        }
+        let deadline = self
+            .last_activity
+            .checked_add(Duration::from_secs(timeout.saturating_mul(60)))?;
+        if Instant::now() >= deadline {
+            self.lock();
+            if self.locked {
+                context.request_repaint();
+                return None;
             }
+            // A configured vault may have been removed externally.
+            return Some(Instant::now() + Duration::from_secs(1));
+        }
+        Some(deadline)
+    }
+}
+
+impl eframe::App for App {
+    fn native_background_update(&mut self, context: &egui::Context) -> (Option<Instant>, bool) {
+        // This hook runs on the same native thread as logic()/ui(), with no
+        // concurrent access to profiles, terminals, approvals or vault keys.
+        // The normal logic pass services the queue; fill in missed passes.
+        const INTERVAL: Duration = Duration::from_millis(50);
+        let idle_wake = self.enforce_idle_lock(context);
+        if (self.agent.active() || self.openai_tunnel.is_some())
+            && self.last_service.elapsed() >= INTERVAL
+        {
+            self.service_backend_and_agent(context);
+        }
+        let agent_wake = (self.agent.active() || self.openai_tunnel.is_some())
+            .then(|| self.last_service + INTERVAL);
+        let next = idle_wake.into_iter().chain(agent_wake).min();
+        (next, self.agent.take_attention_request())
+    }
+
+    fn raw_input_hook(&mut self, context: &egui::Context, raw: &mut egui::RawInput) {
+        if !raw.events.is_empty() {
+            self.last_activity = Instant::now();
+        }
+        self.capture_terminal_navigation(context, raw);
+    }
+
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.enforce_idle_lock(context);
+        self.service_backend_and_agent(context);
+        if context.input(|input| input.viewport().close_requested()) && !self.exit_confirmed {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_exit(context);
+        }
+    }
+
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let context = &root.ctx().clone();
+        self.restore_terminal_navigation(context);
+        if !self.file_interaction_allowed()
+            || (self.show_keys || (!self.file_workspace_active() && self.sidebar.is_none()))
+        {
+            self.explorer.folder_draft = None;
+        }
+        if !self.file_interaction_allowed()
+            || self.sessions_sidebar.is_none()
+            || self.file_workspace_active()
+        {
+            self.session_folder_ui.cancel(context);
         }
         self.settle_wheel_zoom(context);
         if self.dialog.is_none()
             && self.message.is_none()
             && !self.locked
             && !self.host_trust.blocking()
+            && !self.agent.blocks_terminal_input()
         {
             self.shortcuts(context);
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.theme.bg))
-            .show(context, |ui| {
+            .show(root, |ui| {
                 if self.locked {
                     self.lock_screen(ui);
                     return;
@@ -912,6 +1519,11 @@ impl eframe::App for App {
                 let menu = top_band(full, 26.0);
                 self.menu_bar(ui, menu);
                 let status = full.with_min_y(full.bottom() - 23.0);
+                if self.file_workspace_active() {
+                    self.center(ui, full.with_min_y(menu.bottom()).with_max_y(status.top()));
+                    self.status(ui, status);
+                    return;
+                }
                 let shell_height = if self.bottom_open {
                     self.bottom_height
                         .min((status.top() - menu.bottom()) * 0.48)
@@ -950,7 +1562,7 @@ impl eframe::App for App {
                             .with_max_y(sessions.bottom() + 3.0);
                         {
                             let response = ui
-                                .interact(split, ui.id().with("dock-split"), Sense::drag())
+                                .interact(split, ui.scope_id().with("dock-split"), Sense::drag())
                                 .on_hover_cursor(egui::CursorIcon::ResizeVertical);
                             ui.painter().hline(
                                 split.x_range(),
@@ -960,7 +1572,7 @@ impl eframe::App for App {
                                     if response.hovered() {
                                         self.theme.accent
                                     } else {
-                                        self.theme.border
+                                        self.theme.bg
                                     },
                                 ),
                             );
@@ -995,6 +1607,24 @@ impl eframe::App for App {
                         "resize-right",
                     );
                 }
+                if self.bottom_open
+                    && self.dialog.is_none()
+                    && self.message.is_none()
+                    && !self.host_trust.blocking()
+                    && !self.agent.blocks_terminal_input()
+                    && !egui::Popup::is_any_open(context)
+                    && ui.memory(|memory| memory.allows_interaction(ui.layer_id()))
+                    && (self.bottom_request_focus
+                        || (ui.input(|input| {
+                            input.pointer.any_pressed() || input.pointer.any_click()
+                        }) && ui.rect_contains_pointer(bottom.with_min_y(bottom.top() + 23.0))))
+                {
+                    // Resolve both requested and pointer-driven bottom focus
+                    // before any main terminal can process this frame's keys.
+                    self.bottom_focus = true;
+                    self.bottom_request_focus = true;
+                    self.focus_terminal = false;
+                }
                 self.center(
                     ui,
                     body.with_min_x(body.left() + lw + if lw > 0.0 { 4.0 } else { 0.0 })
@@ -1006,7 +1636,11 @@ impl eframe::App for App {
                         .with_min_y(bottom.top() - 2.0)
                         .with_max_y(bottom.top() + 2.0);
                     let response = ui
-                        .interact(split, ui.id().with("bottom-shell-resize"), Sense::drag())
+                        .interact(
+                            split,
+                            ui.scope_id().with("bottom-shell-resize"),
+                            Sense::drag(),
+                        )
                         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
                     if response.dragged() {
                         self.bottom_height =
@@ -1031,7 +1665,7 @@ impl eframe::App for App {
             && !self.locked
         {
             let response =
-                egui::Modal::new(egui::Id::new("desktop-shortcut-setup")).show(context, |ui| {
+                egui::Modal::new(egui::Id::unique("desktop-shortcut-setup")).show(context, |ui| {
                     ui.heading("RTerm setup");
                     ui.label(crate::i18n::tr(ui, "Create a desktop shortcut?"));
                     ui.horizontal(|ui| {
@@ -1066,7 +1700,7 @@ fn resize_bar(
     id: &str,
 ) {
     let response = ui
-        .interact(rect, ui.id().with(id), Sense::drag())
+        .interact(rect, ui.scope_id().with(id), Sense::drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     {
         ui.painter().vline(
@@ -1077,7 +1711,7 @@ fn resize_bar(
                 if response.hovered() || response.dragged() {
                     theme.accent
                 } else {
-                    theme.border
+                    theme.bg
                 },
             ),
         );
@@ -1090,723 +1724,5 @@ fn resize_bar(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(all(windows, feature = "benchmark"))]
-    #[test]
-    #[ignore = "requires Neovim on PATH; exercises a real local Windows PTY"]
-    fn native_neovim_accepts_arrows_escape_search_and_quit() {
-        let context = egui::Context::default();
-        let mut app = App::with_settings(&context, Settings::benchmark_defaults(), false);
-        let mut terminal = Terminal::new(
-            1,
-            "Editor test".into(),
-            Kind::Local,
-            &app.settings.terminal(),
-        );
-        terminal.queue_local("cmd.exe", false);
-        app.terminals.push(terminal);
-        app.active = Some(1);
-        let mut frame = eframe::Frame::_new_kittest();
-        let mut render = |app: &mut App, events: Vec<egui::Event>| {
-            let mut raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
-                events,
-                ..Default::default()
-            };
-            eframe::App::raw_input_hook(app, &context, &mut raw);
-            let _ = context.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame));
-        };
-        fn wait_for(
-            app: &mut App,
-            render: &mut impl FnMut(&mut App, Vec<egui::Event>),
-            label: &str,
-            predicate: impl Fn(&Terminal) -> bool,
-        ) {
-            let deadline = Instant::now() + Duration::from_secs(12);
-            loop {
-                render(app, vec![]);
-                if predicate(&app.terminals[0]) {
-                    return;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "Timed out waiting for {label}: {:?}",
-                    app.terminals[0].status()
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        let key = |key, repeat| egui::Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed: true,
-            repeat,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let text = |value: &str| egui::Event::Text(value.into());
-        wait_for(&mut app, &mut render, "cmd prompt", |term| {
-            !term.starting() && term.visible_line_matches(|line| line.ends_with('>'))
-        });
-        render(
-            &mut app,
-            vec![
-                text(
-                    "nvim --clean -i NONE -n -c \"call setline(1, 'RTNAVabcdef')\" -c \"normal! 0\"",
-                ),
-                key(Key::Enter, false),
-            ],
-        );
-        wait_for(&mut app, &mut render, "Neovim buffer", |term| {
-            term.visible_line_is("RTNAVabcdef")
-        });
-        render(
-            &mut app,
-            vec![
-                key(Key::ArrowRight, false),
-                key(Key::ArrowRight, true),
-                key(Key::ArrowRight, true),
-                text("i"),
-                text("X"),
-            ],
-        );
-        wait_for(
-            &mut app,
-            &mut render,
-            "three right movements and insert",
-            |term| term.visible_line_is("RTNXAVabcdef"),
-        );
-        render(&mut app, vec![key(Key::Escape, false)]);
-        wait_for(&mut app, &mut render, "leave insert mode", |term| {
-            !term.visible_line_matches(|line| line.contains("-- INSERT --"))
-        });
-        render(&mut app, vec![text("/abcdef")]);
-        wait_for(&mut app, &mut render, "search command", |term| {
-            term.visible_line_is("/abcdef")
-        });
-        render(&mut app, vec![key(Key::Enter, false)]);
-        // Search is accepted in normal mode, and command-line entry then quits.
-        render(&mut app, vec![text(":q!"), key(Key::Enter, false)]);
-        wait_for(&mut app, &mut render, "return to cmd", |term| {
-            term.visible_line_matches(|line| line.ends_with('>'))
-                && !term.visible_line_is("RTNXAVabcdef")
-        });
-        render(
-            &mut app,
-            vec![text("echo RTERM_EDITOR_RETURNED"), key(Key::Enter, false)],
-        );
-        wait_for(
-            &mut app,
-            &mut render,
-            "shell command after editor exit",
-            |term| term.visible_line_is("RTERM_EDITOR_RETURNED"),
-        );
-        app.terminals[0].mark_closed();
-    }
-
-    #[test]
-    fn wallpaper_is_exclusive_to_main_terminal_tabs() {
-        let context = egui::Context::default();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("wallpaper.png");
-        image::RgbaImage::from_pixel(64, 32, image::Rgba([32, 128, 255, 255]))
-            .save(&path)
-            .unwrap();
-        let mut settings = Settings::benchmark_defaults();
-        settings.set("background_path", path.to_string_lossy().into_owned());
-        settings.set("background_enabled", "1".into());
-        let mut app = App::with_settings(&context, settings, false);
-        assert!(app.wallpaper.is_some());
-        let options = app.settings.terminal();
-        app.terminals
-            .push(Terminal::new(1, "Main".into(), Kind::Local, &options));
-        app.active = Some(1);
-        app.bottom_shell = Some(Terminal::new(2, "Shell".into(), Kind::Local, &options));
-        app.bottom_open = true;
-        let mut split = 0.0;
-        let output = context.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let bounds = ui.max_rect();
-                    split = bounds.bottom() - 200.0;
-                    app.center(ui, bounds.with_max_y(split));
-                    app.bottom_panel(ui, bounds.with_min_y(split));
-                });
-            },
-        );
-        let primitives = context.tessellate(output.shapes, output.pixels_per_point);
-        let images: Vec<_> = primitives
-            .iter()
-            .filter_map(|primitive| match &primitive.primitive {
-                egui::epaint::Primitive::Mesh(mesh)
-                    if mesh.texture_id != egui::TextureId::default() =>
-                {
-                    Some(mesh.calc_bounds())
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(!images.is_empty(), "main terminal must retain wallpaper");
-        assert!(
-            images.iter().all(|bounds| bounds.bottom() <= split),
-            "wallpaper must not enter bottom shell"
-        );
-    }
-
-    #[test]
-    fn remote_connection_status_does_not_enter_terminal_grid() {
-        use std::{
-            io::{Read, Write},
-            net::TcpListener,
-        };
-        let context = egui::Context::default();
-        let mut app = App::with_settings(&context, Settings::benchmark_defaults(), false);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        app.connect(
-            Profile {
-                name: "Test remote".into(),
-                connection: Connection::Telnet(crate::models::TelnetConfig {
-                    host: "127.0.0.1".into(),
-                    port: listener.local_addr().unwrap().port(),
-                }),
-            },
-            None,
-        );
-        let render = |app: &mut App, font: f32| {
-            app.settings.set("font_size", font.to_string());
-            context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 450.0))),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        app.center(ui, ui.max_rect());
-                    });
-                },
-            )
-        };
-        for font in [40.0, 12.0, 40.0] {
-            let output = render(&mut app, font);
-            assert_eq!(app.terminals[0].status().1, "Ln 1, Col 1");
-            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Connecting…")));
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "local test connection timed out");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("{error}"),
-            }
-        };
-        // Accepted sockets can inherit O_NONBLOCK on BSD/macOS. The
-        // listener uses nonblocking accept, but this fixture uses bounded
-        // blocking reads and writes on the connected stream.
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream.write_all(b"READY> ").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.terminals[0].status().1 != "Ln 1, Col 8" {
-            app.poll(&context);
-            assert!(
-                Instant::now() < deadline,
-                "first remote prompt missing: {:?}",
-                app.terminals[0].status()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let output = render(&mut app, 40.0);
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("READY>"))));
-        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("Connecting"))));
-
-        // Recreate the focus race: requesting focus again resets egui's
-        // EventFilter. Exercise the actual eframe raw hook, not just a steady
-        // terminal widget, and check bytes at the other end of the socket.
-        let focus = context.memory(|m| m.focused()).expect("terminal focused");
-        assert_eq!(context.data(|data| data.get_temp::<u64>(focus)), app.active);
-        let key = |key, repeat| egui::Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed: true,
-            repeat,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let mut frame = eframe::Frame::_new_kittest();
-        for (alternate, expected) in [
-            (false, b"\x1b[C\x1b[C\x1b[C\x1b:q\r\n".as_slice()),
-            (true, b"\x1bOC\x1bOC\x1bOC\x1b:q\r\n".as_slice()),
-        ] {
-            if alternate {
-                app.terminals[0].receive(b"\x1b[?1049h\x1b[?1h");
-            }
-            context.memory_mut(|m| m.request_focus(focus));
-            let mut raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
-                events: vec![
-                    key(Key::ArrowRight, false),
-                    key(Key::ArrowRight, true),
-                    key(Key::ArrowRight, true),
-                    key(Key::Escape, false),
-                    egui::Event::Text(":".into()),
-                    egui::Event::Text("q".into()),
-                    key(Key::Enter, false),
-                ],
-                ..Default::default()
-            };
-            eframe::App::raw_input_hook(&mut app, &context, &mut raw);
-            assert_eq!(app.terminal_navigation.len(), 4);
-            let _ = context.run(raw, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
-            let mut got = vec![0; expected.len()];
-            stream.read_exact(&mut got).unwrap();
-            assert_eq!(got, expected);
-            assert_eq!(context.memory(|m| m.focused()), Some(focus));
-        }
-    }
-
-    #[test]
-    fn fullscreen_keyboard_zoom_uses_visible_font_and_keeps_ui_scale() {
-        let context = egui::Context::default();
-        let mut app = App::with_settings(&context, Settings::benchmark_defaults(), false);
-        app.settings.set("font_size", "28".into());
-        let options = app.settings.terminal();
-        app.terminals
-            .push(Terminal::new(1, "nload".into(), Kind::Ssh, &options));
-        app.active = Some(1);
-        // Mark the fixture as connected so prepare_remote does not replace
-        // the grid while measuring the initial (still disconnected) pane.
-        app.terminals[0].endpoint = Some(123);
-        app.terminals[0].receive(b"\x1b[?1049h\x1b[HRTZOOM");
-        let mut frame = eframe::Frame::_new_kittest();
-        let modifiers = egui::Modifiers {
-            ctrl: true,
-            command: true,
-            ..Default::default()
-        };
-        let key = |key, repeat| egui::Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed: true,
-            repeat,
-            modifiers,
-        };
-        let mut render = |app: &mut App, events: Vec<egui::Event>, time: f64| {
-            let mut raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
-                time: Some(time),
-                modifiers,
-                events,
-                ..Default::default()
-            };
-            eframe::App::raw_input_hook(app, &context, &mut raw);
-            context.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
-        };
-        render(&mut app, vec![], 0.0);
-        let fitted = app.terminals[0].zoom_base(options.font);
-        assert!(
-            fitted < options.font && fitted > 10.0,
-            "fitted font: {fitted}"
-        );
-        let original_size = app.terminals[0].size();
-        let ui_scale = context.zoom_factor();
-        let out = render(
-            &mut app,
-            vec![key(Key::Minus, false), key(Key::Minus, true)],
-            0.1,
-        );
-        assert_eq!(app.settings.terminal().font, fitted - 2.0);
-        assert!(app.terminals[0].size().cols > original_size.cols);
-        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "RTZOOM"
-                && text.galley.job.sections[0].format.font_id.size == fitted - 2.0
-        )));
-        assert_eq!(context.zoom_factor(), ui_scale);
-        // Zoom above the original automatic fit, without getting capped.
-        render(&mut app, vec![key(Key::Equals, false); 3], 0.2);
-        assert_eq!(app.settings.terminal().font, fitted + 1.0);
-        assert!(app.terminals[0].size().cols < original_size.cols);
-        // A curses redraw can briefly return to the primary screen.
-        let size = app.terminals[0].size();
-        app.terminals[0].receive(b"\x1b[?1049l");
-        render(&mut app, vec![], 0.3);
-        assert_eq!(app.terminals[0].size(), size);
-        app.terminals[0].receive(b"\x1b[?1049h");
-        render(&mut app, vec![key(Key::Minus, false)], 0.4);
-        assert_eq!(app.settings.terminal().font, fitted);
-        render(&mut app, vec![key(Key::Num0, false)], 0.5);
-        assert_eq!(app.settings.terminal().font, 13.0);
-        assert_eq!(context.zoom_factor(), ui_scale);
-    }
-
-    #[test]
-    fn fullscreen_wheel_zoom_and_bottom_keyboard_zoom_are_independent() {
-        let context = egui::Context::default();
-        let mut app = App::with_settings(&context, Settings::benchmark_defaults(), false);
-        app.settings.set("font_size", "28".into());
-        let options = app.settings.terminal();
-        let mut main = Terminal::new(1, "nload".into(), Kind::Ssh, &options);
-        main.endpoint = Some(123);
-        main.receive(b"\x1b[?1049h\x1b[HRTMAIN");
-        app.terminals.push(main);
-        app.active = Some(1);
-        app.bottom_shell = Some(Terminal::new(
-            2,
-            "Shell".into(),
-            Kind::Local,
-            &app.bottom_options(),
-        ));
-        app.bottom_open = true;
-        let mut frame = eframe::Frame::_new_kittest();
-        let modifiers = egui::Modifiers {
-            ctrl: true,
-            command: true,
-            ..Default::default()
-        };
-        let key = |key| egui::Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed: true,
-            repeat: false,
-            modifiers,
-        };
-        let wheel = |position, delta| {
-            vec![
-                egui::Event::PointerMoved(position),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: vec2(0.0, delta),
-                    modifiers,
-                },
-            ]
-        };
-        let mut render = |app: &mut App, events: Vec<egui::Event>, time: f64| {
-            let mut raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
-                time: Some(time),
-                modifiers,
-                events,
-                ..Default::default()
-            };
-            eframe::App::raw_input_hook(app, &context, &mut raw);
-            context.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame))
-        };
-        render(&mut app, vec![], 0.0);
-        let fitted = app.zoom_base(Some(1));
-        assert!(fitted < 28.0 && fitted > 8.0);
-        let bottom_size = app.bottom_shell.as_ref().unwrap().size();
-        let main_size = app.terminals[0].size();
-        let out = render(&mut app, wheel(pos2(600.0, 300.0), -1.0), 0.1);
-        assert_eq!(app.zoom_preview(1), Some(fitted - 1.0));
-        assert_eq!(app.zoom_preview(2), None);
-        assert_eq!(app.terminals[0].size(), main_size);
-        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "RTMAIN"
-                && text.galley.job.sections[0].format.font_id.size == fitted - 1.0
-        )));
-        render(&mut app, vec![], 0.2);
-        assert_eq!(app.settings.terminal().font, fitted - 1.0);
-        assert!(app.terminals[0].size().cols > main_size.cols);
-        assert_eq!(app.bottom_shell.as_ref().unwrap().size(), bottom_size);
-        let main_size = app.terminals[0].size();
-        // Keyboard zoom follows the currently focused terminal.
-        app.bottom_request_focus = true;
-        render(&mut app, vec![], 0.3);
-        assert!(app.bottom_focus);
-        let bottom_font = app.bottom_font;
-        render(&mut app, vec![key(Key::Minus)], 0.4);
-        assert_eq!(app.bottom_font, bottom_font - 1.0);
-        assert_eq!(app.terminals[0].size(), main_size);
-        let bottom_size = app.bottom_shell.as_ref().unwrap().size();
-        render(&mut app, wheel(pos2(600.0, 650.0), -2.0), 0.5);
-        assert_eq!(app.zoom_preview(2), Some(bottom_font - 3.0));
-        assert_eq!(app.zoom_preview(1), None);
-        assert_eq!(app.bottom_shell.as_ref().unwrap().size(), bottom_size);
-        render(&mut app, vec![key(Key::Equals)], 0.51);
-        assert_eq!(app.bottom_font, bottom_font - 2.0);
-        assert_eq!(app.terminals[0].size(), main_size);
-        render(&mut app, vec![key(Key::Num0)], 0.6);
-        assert_eq!(app.bottom_font, 13.0);
-        assert_eq!(app.settings.get("bottom_font_size"), "13");
-        assert_eq!(app.settings.terminal().font, fitted - 1.0);
-        assert_eq!(app.terminals[0].size(), main_size);
-    }
-
-    #[test]
-    fn ctrl_wheel_zooms_only_terminal_and_consumes_scroll() {
-        let context = egui::Context::default();
-        let mut app = App::with_settings(&context, Settings::benchmark_defaults(), false);
-        let options = app.settings.terminal();
-        app.terminals
-            .push(Terminal::new(1, "Main".into(), Kind::Local, &options));
-        app.active = Some(1);
-        app.bottom_shell = Some(Terminal::new(2, "Shell".into(), Kind::Local, &options));
-        app.bottom_open = true;
-        let mut frame = eframe::Frame::_new_kittest();
-        let render = |app: &mut App,
-                      frame: &mut eframe::Frame,
-                      pos: egui::Pos2,
-                      delta: f32,
-                      ctrl: bool,
-                      time: f64| {
-            let modifiers = egui::Modifiers {
-                ctrl,
-                command: ctrl,
-                ..Default::default()
-            };
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
-                    time: Some(time),
-                    modifiers,
-                    events: vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Line,
-                            delta: vec2(0.0, delta),
-                            modifiers,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |ctx| eframe::App::update(app, ctx, frame),
-            );
-            app.settings.terminal().font
-        };
-        let original = options.font;
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(600.0, 300.0), 1.0, true, 0.0),
-            original
-        );
-        assert_eq!(context.input(|input| input.raw_scroll_delta.y), 0.0);
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(600.0, 300.0), 1.0, false, 0.01),
-            original + 1.0
-        );
-        assert!(context.input(|input| input.raw_scroll_delta.y) > 0.0);
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(100.0, 300.0), 1.0, true, 0.02),
-            original + 1.0
-        );
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(600.0, 650.0), -1.0, true, 0.03),
-            original + 1.0
-        );
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(600.0, 650.0), 0.0, true, 0.12),
-            original + 1.0
-        );
-        assert_eq!(app.bottom_font, original - 1.0);
-        let size = app.terminals[0].size();
-        // Rapid changes which cancel out must never resize the terminal grid.
-        for i in 0..20 {
-            let delta = if i % 2 == 0 { 5.0 } else { -5.0 };
-            assert_eq!(
-                render(
-                    &mut app,
-                    &mut frame,
-                    pos2(600.0, 300.0),
-                    delta,
-                    true,
-                    0.13 + f64::from(i) * 0.01
-                ),
-                original + 1.0
-            );
-            assert_eq!(app.terminals[0].size(), size);
-        }
-        assert!(app.pending_wheel_zoom.is_none());
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(600.0, 300.0), 100.0, true, 0.40),
-            original + 1.0
-        );
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(600.0, 300.0), 0.0, true, 0.49),
-            32.0
-        );
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(600.0, 300.0), -100.0, true, 0.50),
-            32.0
-        );
-        assert_eq!(
-            render(&mut app, &mut frame, pos2(600.0, 300.0), 0.0, false, 0.51),
-            8.0
-        );
-    }
-
-    #[test]
-    fn applying_settings_switches_all_supported_languages() {
-        let context = egui::Context::default();
-        let mut app = App::with_settings(&context, Settings::benchmark_defaults(), false);
-        for &(code, _) in crate::i18n::CHOICES
-            .iter()
-            .filter(|(code, _)| *code != "auto")
-        {
-            app.settings.set("language", code.into());
-            app.apply_settings(&context);
-            let expected = if crate::i18n::SCRIPT_LOCALES.contains(&code)
-                && crate::i18n::system_font(code).is_none()
-            {
-                "en"
-            } else {
-                code
-            };
-            assert_eq!(crate::i18n::current(&context), expected, "{code}");
-            let _ = context.run(Default::default(), |ctx| {
-                for key in [
-                    "Settings",
-                    "Apply",
-                    "Cancel",
-                    "Language",
-                    "Appearance",
-                    "Interface Scale",
-                    "Adjust the size of menus, panels, and text",
-                ] {
-                    let label = crate::i18n::text(ctx, key);
-                    if expected != "en" {
-                        assert_ne!(label, key, "{code}: {key}");
-                    }
-                    assert!(
-                        ctx.fonts_mut(|fonts| {
-                            fonts.has_glyphs(&app.theme.chrome_font(12.0), label)
-                        }),
-                        "{code}: {label}"
-                    );
-                }
-            });
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn interface_scale_applies_at_startup_and_when_settings_change() {
-        let context = egui::Context::default();
-        let mut settings = Settings::benchmark_defaults();
-        settings.set("interface_scale", "125".into());
-        let mut app = App::with_settings(&context, settings, false);
-        let _ = context.run(Default::default(), |_| {});
-        assert_eq!(context.zoom_factor(), 1.25);
-
-        app.settings.set("interface_scale", "100".into());
-        app.apply_settings(&context);
-        let _ = context.run(Default::default(), |_| {});
-        assert_eq!(context.zoom_factor(), 1.0);
-    }
-
-    #[test]
-    fn workspace_and_dialogs_have_unique_widget_ids() {
-        let context = egui::Context::default();
-        context.enable_accesskit();
-        context.options_mut(|options| options.warn_on_id_clash = true);
-        let mut app = App::with_settings(&context, Settings::benchmark_defaults(), false);
-        let options = app.settings.terminal();
-        app.terminals
-            .push(Terminal::new(1, "Terminal 1".into(), Kind::Local, &options));
-        app.terminals
-            .push(Terminal::new(2, "Terminal 2".into(), Kind::Local, &options));
-        app.active = Some(1);
-        app.bottom_shell = Some(Terminal::new(3, "Shell".into(), Kind::Local, &options));
-        app.bottom_open = true;
-        let mut frame = eframe::Frame::_new_kittest();
-        let check = |app: &mut App, frame: &mut eframe::Frame| {
-            for _ in 0..2 {
-                let output = context.run(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
-                        ..Default::default()
-                    },
-                    |ctx| eframe::App::update(app, ctx, frame),
-                );
-                for shape in output.shapes {
-                    if let egui::Shape::Text(text) = &shape.shape {
-                        let text = text.galley.text();
-                        assert!(
-                            !text.contains("Second use of") && !text.contains("Double use of"),
-                            "{text}"
-                        );
-                    }
-                }
-            }
-        };
-        check(&mut app, &mut frame);
-        app.keys.open = true;
-        app.show_keys = true;
-        check(&mut app, &mut frame);
-        app.vault_keys.push(crate::models::SshKey {
-            name: "Example key".into(),
-            private_key: String::new(),
-            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA example".into(),
-            key_type: "ed25519".into(),
-        });
-        check(&mut app, &mut frame);
-        for page in 0..7 {
-            let mut settings = app.settings.clone();
-            settings.test_set_page(page);
-            app.dialog = Some(Dialog::settings(&settings, None));
-            check(&mut app, &mut frame);
-        }
-        app.dialog = Some(Dialog::About);
-        check(&mut app, &mut frame);
-    }
-
-    #[test]
-    fn bottom_shell_keeps_its_session_and_restores_focus() {
-        let context = egui::Context::default();
-        let mut app = App::with_settings(&context, Settings::benchmark_defaults(), false);
-        let options = app.settings.terminal();
-        app.terminals
-            .push(Terminal::new(1, "Main".into(), Kind::Local, &options));
-        app.active = Some(1);
-        app.bottom_shell = Some(Terminal::new(2, "Shell".into(), Kind::Local, &options));
-        app.toggle_bottom_shell();
-        assert!(app.bottom_open && app.bottom_focus && app.bottom_request_focus);
-        assert_eq!(app.selected().unwrap().tab, 2);
-        let mut frame = eframe::Frame::_new_kittest();
-        let render = |app: &mut App, frame: &mut eframe::Frame| {
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
-                    ..Default::default()
-                },
-                |ctx| eframe::App::update(app, ctx, frame),
-            );
-        };
-        render(&mut app, &mut frame);
-        let shell_focus = context
-            .memory(|memory| memory.focused())
-            .expect("shell has focus");
-        app.dialog = Some(Dialog::About);
-        render(&mut app, &mut frame);
-        render(&mut app, &mut frame);
-        app.dialog = None;
-        app.focus_terminal_after_dialog();
-        assert!(app.bottom_request_focus && !app.focus_terminal);
-        render(&mut app, &mut frame);
-        assert!(
-            app.bottom_request_focus,
-            "wait for the modal layer to clear"
-        );
-        render(&mut app, &mut frame);
-        assert!(!app.bottom_request_focus);
-        assert_eq!(context.memory(|memory| memory.focused()), Some(shell_focus));
-        app.toggle_bottom_shell();
-        assert!(!app.bottom_open && !app.bottom_focus);
-        assert_eq!(app.selected().unwrap().tab, 1);
-        app.toggle_bottom_shell();
-        assert_eq!(app.selected().unwrap().tab, 2);
-        app.activate(1);
-        assert!(!app.bottom_focus && !app.bottom_request_focus);
-        assert_eq!(app.selected().unwrap().tab, 1);
-    }
-}
+#[path = "../../tests/unit/app/layout.rs"]
+mod tests;

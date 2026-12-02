@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy)]
 enum MenuEntry {
     Item(&'static str, Action),
+    Disabled(&'static str, Action),
     Shortcut(&'static str, Action, Key),
     Divider,
 }
@@ -23,9 +24,8 @@ impl App {
                 vec2(width, rect.height() - inset * 2.0),
             );
             x += width + 0.0;
-            let response = ui.interact(bounds, ui.id().with(("menu", name)), Sense::click());
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+            let response = ui.interact(bounds, ui.scope_id().with(("menu", name)), Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
             let popup = styled_menu(egui::Popup::menu(&response), t).show(|ui| {
                 let mut items = menu_entries(name, self.agent.active()).to_vec();
                 if name == "AI" && self.agent.active() && self.tunnel_profile.is_some() {
@@ -38,6 +38,36 @@ impl App {
                 }
                 if name == "Session" && self.settings.on("vault_enabled") {
                     items.push(MenuEntry::Item("Lock", Action::Lock));
+                }
+                for entry in &mut items {
+                    if let MenuEntry::Item(label, action) = *entry {
+                        if matches!(action, Action::FreeType(_)) {
+                            *entry = MenuEntry::Item(
+                                label,
+                                Action::FreeType(self.settings.on("free_type")),
+                            );
+                        }
+                        let disabled = match action {
+                            Action::SplitNew(_) => {
+                                self.show_keys
+                                    || self.file_workspace_active()
+                                    || !self.splits.can_split()
+                            }
+                            Action::SinglePane => {
+                                self.file_workspace_active() || !self.splits.is_split()
+                            }
+                            Action::FileWorkspace => self.show_keys,
+                            Action::Copy
+                            | Action::Paste
+                            | Action::Clear
+                            | Action::SelectAll
+                            | Action::JumpCommand(_) => self.file_workspace_active(),
+                            _ => false,
+                        };
+                        if disabled {
+                            *entry = MenuEntry::Disabled(label, action);
+                        }
+                    }
                 }
                 action = dropdown(ui, t, &items);
             });
@@ -91,8 +121,20 @@ fn menu_entries(name: &str, agent_active: bool) -> &'static [MenuEntry] {
         ],
         "View" => &[
             Item("Toggle Explorer", Action::Explorer),
+            Item("File Manager", Action::FileWorkspace),
             Item("Toggle Sessions", Action::Sessions),
             Item("Bottom Shell", Action::BottomShell),
+            Divider,
+            Item(
+                "Split Right (New Terminal)",
+                Action::SplitNew(splits::Direction::Right),
+            ),
+            Item(
+                "Split Down (New Terminal)",
+                Action::SplitNew(splits::Direction::Down),
+            ),
+            Item("Single Pane", Action::SinglePane),
+            Item("Free Type Mode", Action::FreeType(false)),
             Divider,
             Shortcut("Zoom In", Action::Zoom(1.0), Key::Plus),
             Shortcut("Zoom Out", Action::Zoom(-1.0), Key::Minus),
@@ -176,9 +218,10 @@ fn dropdown(ui: &mut egui::Ui, t: Theme, entries: &[MenuEntry]) -> Option<Action
     // Use the popup's left-aligned layout. add_sized would center the label in each row.
     let mut action = None;
     for &entry in entries {
-        let (label, item, shortcut) = match entry {
-            MenuEntry::Item(label, action) => (label, action, None),
-            MenuEntry::Shortcut(label, action, key) => (label, action, Some(key)),
+        let (label, item, shortcut, enabled) = match entry {
+            MenuEntry::Item(label, action) => (label, action, None, true),
+            MenuEntry::Disabled(label, action) => (label, action, None, false),
+            MenuEntry::Shortcut(label, action, key) => (label, action, Some(key), true),
             MenuEntry::Divider => {
                 let (line, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -190,7 +233,7 @@ fn dropdown(ui: &mut egui::Ui, t: Theme, entries: &[MenuEntry]) -> Option<Action
                 continue;
             }
         };
-        if menu_row(ui, t, label, item, shortcut).clicked() {
+        if menu_row(ui, t, label, item, shortcut, enabled).clicked() {
             action = Some(item);
             ui.close();
         }
@@ -202,7 +245,7 @@ fn menu_width(ui: &mut egui::Ui, t: Theme, entries: &[MenuEntry]) -> f32 {
     let mut width = 270.0_f32;
     for entry in entries {
         let (label, reserve) = match entry {
-            MenuEntry::Item(label, _) => (*label, 38.0),
+            MenuEntry::Item(label, _) | MenuEntry::Disabled(label, _) => (*label, 38.0),
             MenuEntry::Shortcut(label, _, _) => (*label, 116.0),
             MenuEntry::Divider => continue,
         };
@@ -219,14 +262,27 @@ fn menu_row(
     label: &str,
     action: Action,
     shortcut: Option<Key>,
+    enabled: bool,
 ) -> egui::Response {
     {
         let label = crate::i18n::tr(ui, label);
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-        let highlighted = response.hovered() || response.has_focus();
-        let fg = if highlighted { Color32::WHITE } else { t.text };
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(ui.available_width(), 28.0),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        let highlighted = enabled && (response.hovered() || response.has_focus());
+        let fg = if !enabled {
+            t.dim
+        } else if highlighted {
+            Color32::WHITE
+        } else {
+            t.text
+        };
         if highlighted {
             theme::band(ui, rect, t.accent, None);
         }
@@ -236,6 +292,7 @@ fn menu_row(
             Action::Settings => Some(Icon::Menu),
             Action::Exit => Some(Icon::Close),
             Action::Copy => Some(Icon::File),
+            Action::FreeType(true) => Some(Icon::Check),
             Action::Paste => Some(Icon::Upload),
             Action::Clear => Some(Icon::Trash),
             Action::Keys => Some(Icon::Key),
@@ -281,83 +338,5 @@ fn menu_row(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use egui::{Event, PointerButton, RawInput, Shape};
-
-    #[test]
-    fn terminal_context_menu_aligns_actions_and_uses_the_full_row() {
-        for locale in ["en", "de", "ru"] {
-            check_terminal_context_menu(locale);
-        }
-    }
-
-    fn check_terminal_context_menu(locale: &'static str) {
-        let context = egui::Context::default();
-        crate::i18n::set(&context, locale);
-        theme::install_fonts(&context);
-        let theme = Theme::dark();
-        theme.apply(&context);
-        let mut selected = None;
-        let mut frame = |events| {
-            context.run(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
-                    events,
-                    ..Default::default()
-                },
-                |context| {
-                    egui::CentralPanel::default().show(context, |ui| {
-                        let response = ui.allocate_response(vec2(500.0, 400.0), Sense::click());
-                        if let Some(action) =
-                            terminal_menu(egui::Popup::context_menu(&response), theme)
-                        {
-                            selected = Some(action);
-                        }
-                    });
-                },
-            )
-        };
-        let pointer = |pos, button, pressed| Event::PointerButton {
-            pos,
-            button,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let anchor = pos2(120.0, 140.0);
-        frame(vec![Event::PointerMoved(anchor)]);
-        frame(vec![pointer(anchor, PointerButton::Secondary, true)]);
-        frame(vec![pointer(anchor, PointerButton::Secondary, false)]);
-        let popup = frame(vec![]);
-
-        let rows = ["Copy", "Paste", "Clear Terminal", "Reset Font Size"].map(|label| {
-            let label = crate::i18n::text(&context, label);
-            popup
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    Shape::Text(text) if text.galley.text() == label => {
-                        let rect = Rect::from_min_size(text.pos, text.galley.size());
-                        assert!(
-                            rect.right() <= shape.clip_rect.right() + 1.0,
-                            "{locale}: {label} clipped"
-                        );
-                        Some(rect)
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("{label} is missing from the terminal context menu"))
-        });
-        assert!(
-            rows.iter()
-                .all(|row| (row.left() - rows[0].left()).abs() < 1.0),
-            "menu rows are not aligned: {rows:?}"
-        );
-
-        let hit = pos2(rows[3].left() + 145.0, rows[3].center().y);
-        frame(vec![Event::PointerMoved(hit)]);
-        frame(vec![pointer(hit, PointerButton::Primary, true)]);
-        frame(vec![pointer(hit, PointerButton::Primary, false)]);
-        assert!(matches!(selected, Some(Action::ResetZoom)));
-    }
-}
+#[path = "../../tests/unit/app/menu.rs"]
+mod tests;

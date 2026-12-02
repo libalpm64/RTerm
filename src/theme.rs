@@ -119,7 +119,7 @@ impl Theme {
         style.visuals.menu_corner_radius = 0.into();
         style.visuals.popup_shadow = egui::Shadow::NONE;
         style.visuals.widgets.noninteractive.corner_radius = 0.into();
-        context.set_style(style);
+        context.set_global_style(style);
     }
 
     pub(crate) fn chrome_font(self, size: f32) -> FontId {
@@ -159,7 +159,8 @@ pub(crate) fn install_fonts(context: &egui::Context) {
     let locale = crate::i18n::current(context);
     // Load every installed CJK script, irrespective of the UI language:
     // the language picker and terminal input/output both need those glyphs.
-    // Prefer the selected locale's glyph forms when fonts overlap.
+    // Prefer the selected locale's glyph forms when fonts overlap. All faces
+    // borrow the deduplicated process-lifetime font collections from i18n.
     static SCRIPT_FONTS: std::sync::LazyLock<Vec<(&'static str, std::sync::Arc<egui::FontData>)>> =
         std::sync::LazyLock::new(|| {
             crate::i18n::SCRIPT_LOCALES
@@ -224,58 +225,6 @@ pub(crate) fn compact_list(height: f32) -> egui::ScrollArea {
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
 }
 
-#[cfg(test)]
-#[test]
-fn compact_list_scrolls_without_reserving_scrollbar_space() {
-    let context = egui::Context::default();
-    let mut viewport = Rect::NOTHING;
-    let mut offset = 0.0;
-    let mut content = 0.0;
-    let mut render = |events| {
-        let _ = context.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 300.0))),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let width = ui.available_width();
-                    let result = compact_list(90.0).show(ui, |ui| {
-                        for _ in 0..50 {
-                            ui.allocate_exact_size(
-                                vec2(ui.available_width(), 18.0),
-                                Sense::hover(),
-                            );
-                        }
-                    });
-                    assert!((result.inner_rect.width() - width).abs() < 1.0);
-                    assert!(result.inner_rect.height() <= 90.0);
-                    viewport = result.inner_rect;
-                    offset = result.state.offset.y;
-                    content = result.content_size.y;
-                });
-            },
-        );
-        (viewport, offset, content)
-    };
-    let (viewport, offset, content) = render(vec![]);
-    assert_eq!(offset, 0.0);
-    assert!(content > viewport.height());
-    let (_, offset, _) = render(vec![
-        egui::Event::PointerMoved(viewport.center()),
-        egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, -160.0),
-            modifiers: egui::Modifiers::NONE,
-        },
-    ]);
-    assert!(
-        offset > 0.0,
-        "overflow must scroll even with hidden scrollbars"
-    );
-}
-
 pub(crate) fn label(
     ui: &egui::Ui,
     rect: Rect,
@@ -310,12 +259,7 @@ pub(crate) fn paint_tab(
 ) {
     let rect = response.rect;
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            title,
-        )
+        egui::WidgetInfo::selected(egui::Role::Tab, ui.is_enabled(), selected, title)
     });
     // The strip owns its background. Hover changes the label color while focus stays inside the tab.
     if response.has_focus() && !selected && !response.hovered() {
@@ -350,13 +294,13 @@ pub(crate) fn paint_tab(
 pub(crate) fn button(
     ui: &mut egui::Ui,
     rect: Rect,
-    id: impl std::hash::Hash,
+    id: impl egui::AsIdSalt,
     text: &str,
     font: FontId,
     foreground: Color32,
     theme: Theme,
 ) -> Response {
-    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, 0.0, theme.hover);
     }
@@ -382,6 +326,7 @@ pub(crate) enum Icon {
     Refresh,
     Up,
     Folder,
+    FolderAdd,
     File,
     Play,
     Zoom,
@@ -389,6 +334,12 @@ pub(crate) enum Icon {
     Trash,
     Key,
     Terminal,
+    Server,
+    Network,
+    Plug,
+    Expand,
+    Collapse,
+    Filter,
     Upload,
     Edit,
     Eye,
@@ -402,7 +353,7 @@ pub(crate) fn icon_button(
     glyph: Icon,
     t: Theme,
 ) -> Response {
-    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, 0.0, t.hover);
     }
@@ -458,6 +409,19 @@ pub(crate) fn icon(ui: &egui::Ui, rect: Rect, glyph: Icon, color: Color32) {
             (22., 20.),
             (2., 20.),
         ]),
+        Icon::FolderAdd => {
+            path(&[
+                (2., 20.),
+                (2., 4.),
+                (9., 4.),
+                (12., 7.),
+                (22., 7.),
+                (22., 20.),
+                (2., 20.),
+            ]);
+            path(&[(12., 10.), (12., 17.)]);
+            path(&[(8.5, 13.5), (15.5, 13.5)]);
+        }
         Icon::File => {
             path(&[
                 (5., 22.),
@@ -495,6 +459,52 @@ pub(crate) fn icon(ui: &egui::Ui, rect: Rect, glyph: Icon, color: Color32) {
             path(&[(4., 5.), (10., 11.), (4., 17.)]);
             path(&[(12., 19.), (20., 19.)]);
         }
+        Icon::Server => {
+            for y in [3., 13.] {
+                path(&[(3., y), (21., y), (21., y + 8.), (3., y + 8.), (3., y)]);
+                circle((7., y + 4.), 0.8);
+            }
+        }
+        Icon::Network => {
+            path(&[(12., 8.), (12., 12.), (5., 12.), (5., 16.)]);
+            path(&[(12., 12.), (19., 12.), (19., 16.)]);
+            for (x, y) in [(12., 4.), (5., 20.), (19., 20.)] {
+                circle((x, y), 3.);
+            }
+        }
+        Icon::Plug => {
+            path(&[(8., 3.), (8., 8.), (16., 8.), (16., 3.)]);
+            path(&[
+                (5., 8.),
+                (19., 8.),
+                (19., 12.),
+                (15., 16.),
+                (12., 16.),
+                (12., 22.),
+            ]);
+            path(&[(5., 8.), (5., 12.), (9., 16.), (12., 16.)]);
+        }
+        Icon::Expand => {
+            path(&[(3., 9.), (3., 3.), (9., 3.)]);
+            path(&[(15., 3.), (21., 3.), (21., 9.)]);
+            path(&[(21., 15.), (21., 21.), (15., 21.)]);
+            path(&[(9., 21.), (3., 21.), (3., 15.)]);
+        }
+        Icon::Collapse => {
+            path(&[(3., 9.), (9., 9.), (9., 3.)]);
+            path(&[(15., 3.), (15., 9.), (21., 9.)]);
+            path(&[(21., 15.), (15., 15.), (15., 21.)]);
+            path(&[(9., 21.), (9., 15.), (3., 15.)]);
+        }
+        Icon::Filter => path(&[
+            (3., 4.),
+            (21., 4.),
+            (15., 12.),
+            (15., 20.),
+            (9., 17.),
+            (9., 12.),
+            (3., 4.),
+        ]),
         Icon::Upload => {
             path(&[(3., 15.), (3., 21.), (21., 21.), (21., 15.)]);
             path(&[(6., 9.), (12., 3.), (18., 9.)]);
@@ -526,21 +536,42 @@ pub(crate) fn icon(ui: &egui::Ui, rect: Rect, glyph: Icon, color: Color32) {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn linux_theme_requests_dark_window_decorations() {
-    let context = egui::Context::default();
-    let output = context.run(egui::RawInput::default(), |context| {
-        Theme::dark().apply(context);
-    });
-    assert_eq!(context.theme(), egui::Theme::Dark);
-    assert!(
-        output.viewport_output[&egui::ViewportId::ROOT]
-            .commands
+#[cfg(test)]
+#[path = "../tests/unit/theme.rs"]
+mod tests;
+
+/// Unsmoothed scroll distance from unconsumed wheel events. Terminal input
+/// uses its own line-based accumulation, not egui's kinetic scroll smoothing.
+pub(crate) fn raw_scroll_delta(context: &egui::Context) -> egui::Vec2 {
+    let options = context.options(|options| options.input_options);
+    context.input(|input| {
+        input
+            .events
             .iter()
-            .any(|command| matches!(
-                command,
-                egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark)
-            ))
-    );
+            .filter_map(|event| {
+                let egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                let mut delta = match unit {
+                    egui::MouseWheelUnit::Point => *delta,
+                    egui::MouseWheelUnit::Line => *delta * options.line_scroll_speed,
+                    egui::MouseWheelUnit::Page => *delta * input.viewport_rect().height(),
+                };
+                let horizontal = modifiers.matches_any(options.horizontal_scroll_modifier);
+                let vertical = modifiers.matches_any(options.vertical_scroll_modifier);
+                if horizontal && !vertical {
+                    delta = vec2(delta.x + delta.y, 0.0);
+                } else if vertical && !horizontal {
+                    delta = vec2(0.0, delta.x + delta.y);
+                }
+                Some(delta)
+            })
+            .fold(egui::Vec2::ZERO, |sum, delta| sum + delta)
+    })
 }

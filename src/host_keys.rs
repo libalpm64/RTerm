@@ -29,6 +29,21 @@ pub(crate) fn target(host: &str, port: u16) -> String {
     )
 }
 
+pub(crate) fn display_host(host: &str) -> String {
+    host.chars()
+        .map(|character| match character {
+            '\\' => "\\\\".into(),
+            character
+                if character.is_ascii_graphic()
+                    && !crate::agent_upload::is_unsafe_char(character) =>
+            {
+                character.to_string()
+            }
+            character => format!("\\u{{{:04X}}}", character as u32),
+        })
+        .collect()
+}
+
 pub(crate) struct Store {
     path: Option<PathBuf>,
     memory: BTreeMap<String, Key>,
@@ -46,12 +61,13 @@ impl Store {
         let Some(path) = &self.path else {
             return Ok(self.memory.clone());
         };
-        match std::fs::read(path) {
-            Ok(bytes) => {
+        match crate::storage::read_private_config_file(path, 16 * 1024 * 1024)
+            .map_err(|error| format!("Read known hosts: {error}"))?
+        {
+            Some(bytes) => {
                 serde_json::from_slice(&bytes).map_err(|error| format!("Read known hosts: {error}"))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(error) => Err(format!("Read known hosts: {error}")),
+            None => Ok(BTreeMap::new()),
         }
     }
 
@@ -75,6 +91,37 @@ impl Store {
         } else {
             entries.remove(host);
         }
+        self.save(entries)
+    }
+
+    // Check the entire reviewed selection against the current file before
+    // changing anything. A concurrent rotation/removal must not cause us to
+    // forget a different key, nor partially apply a multi-host request.
+    pub(crate) fn forget_many(&mut self, expected: &BTreeMap<String, Key>) -> Result<(), String> {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let _lock = self
+            .path
+            .as_deref()
+            .map(crate::storage::lock_storage)
+            .transpose()?;
+        let mut entries = self.list()?;
+        if expected
+            .iter()
+            .any(|(host, key)| entries.get(host) != Some(key))
+        {
+            return Err(
+                "A selected trusted key changed. Review the current keys and try again.".into(),
+            );
+        }
+        for host in expected.keys() {
+            entries.remove(host);
+        }
+        self.save(entries)
+    }
+
+    fn save(&mut self, entries: BTreeMap<String, Key>) -> Result<(), String> {
         if let Some(path) = &self.path {
             let bytes = serde_json::to_vec_pretty(&entries).map_err(|error| error.to_string())?;
             crate::storage::write_atomic(path, &bytes)?;
@@ -86,36 +133,5 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn known_hosts_persist_and_require_the_expected_key_for_rotation() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("known-hosts.json");
-        let open = || Store {
-            path: Some(path.clone()),
-            memory: BTreeMap::new(),
-        };
-        let host = target("SERVER.Example.", 2222);
-        assert_eq!(host, target("server.example", 2222));
-        assert_ne!(host, target("server.example", 22));
-        assert_eq!(target("[::1]", 22), target("0:0:0:0:0:0:0:1", 22));
-        let key = Key {
-            algorithm: "ssh-ed25519".into(),
-            fingerprint: "SHA256:fixture".into(),
-        };
-        open().change(&host, None, Some(key.clone())).unwrap();
-        let mut reloaded = open();
-        let mut next = key.clone();
-        next.fingerprint = "SHA256:replacement".into();
-        assert!(reloaded.change(&host, None, Some(next.clone())).is_err());
-        assert_eq!(reloaded.list().unwrap()[&host], key);
-        reloaded
-            .change(&host, Some(&key), Some(next.clone()))
-            .unwrap();
-        assert_eq!(open().list().unwrap()[&host], next);
-        reloaded.change(&host, Some(&next), None).unwrap();
-        assert!(open().list().unwrap().is_empty());
-    }
-}
+#[path = "../tests/unit/host_keys.rs"]
+mod tests;
