@@ -199,7 +199,10 @@ fn script_font_collections_are_borrowed_and_shared_across_faces() {
         assert!(ab_glyph::FontRef::try_from_slice_and_index(bytes, *index).is_ok());
         let again = system_font(code).unwrap();
         assert_eq!(bytes.as_ptr(), again.bytes().as_ptr());
-        assert_eq!(bytes.as_ptr(), SYSTEM_FONTS.collections[path].as_ptr());
+        assert_eq!(
+            bytes.as_ptr(),
+            SYSTEM_FONTS.collections[path].as_ref().as_ptr()
+        );
         if let Some(previous) = distinct.insert(path, bytes.as_ptr()) {
             assert_eq!(
                 previous,
@@ -220,12 +223,12 @@ fn collection_loader_reuses_canonical_path() {
     std::fs::write(&file, include_bytes!("../../assets/inter.ttf")).unwrap();
     let mut fonts = SystemFonts::default();
     let first = fonts.load_collection(&file).unwrap();
-    let pointer = fonts.collections[&first].as_ptr();
+    let pointer = fonts.collections[&first].as_ref().as_ptr();
     let alias = directory.path().join(".").join("fixture.ttf");
     let second = fonts.load_collection(&alias).unwrap();
     assert_eq!(first, second);
     assert_eq!(fonts.collections.len(), 1);
-    assert_eq!(fonts.collections[&second].as_ptr(), pointer);
+    assert_eq!(fonts.collections[&second].as_ref().as_ptr(), pointer);
     assert!(
         fonts
             .load_collection(&directory.path().join("missing.ttf"))
@@ -238,6 +241,26 @@ fn collection_loader_reuses_canonical_path() {
         assert_eq!(fonts.load_collection(&link).unwrap(), first);
         assert_eq!(fonts.collections.len(), 1);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_font_mapping_denies_writes_and_falls_back_when_busy() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("fixture.ttf");
+    let bytes = include_bytes!("../../assets/inter.ttf");
+    std::fs::write(&file, bytes).unwrap();
+
+    let collection = FontCollection::open(&file).unwrap();
+    assert!(matches!(collection, FontCollection::Mapped(_)));
+    assert_eq!(collection.as_ref(), bytes);
+    assert!(std::fs::OpenOptions::new().write(true).open(&file).is_err());
+    drop(collection);
+
+    let _writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    let collection = FontCollection::open(&file).unwrap();
+    assert!(matches!(collection, FontCollection::Owned(_)));
+    assert_eq!(collection.as_ref(), bytes);
 }
 
 #[test]

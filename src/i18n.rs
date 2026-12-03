@@ -1,5 +1,9 @@
 //! UI-only localization. English source strings are the fallback, never keys.
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 use eframe::egui;
 
@@ -201,14 +205,126 @@ pub(crate) fn choice_label<'a>(ui: &mut egui::Ui, code: &str, native: &'a str) -
     }
 }
 
-/// Installed collections have process lifetime, but each file is owned only
-/// once. Each regional face borrows the same immutable bytes with its own
-/// face index. egui can parse borrowed bytes directly instead of cloning a
-/// whole collection into an owned FontVec for every face.
+enum FontCollection {
+    #[cfg(windows)]
+    Mapped(WindowsFontMapping),
+    Owned(Box<[u8]>),
+}
+
+impl FontCollection {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        if let Ok(mapping) = WindowsFontMapping::open(path) {
+            return Ok(Self::Mapped(mapping));
+        }
+        Ok(Self::Owned(std::fs::read(path)?.into_boxed_slice()))
+    }
+}
+
+impl AsRef<[u8]> for FontCollection {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            #[cfg(windows)]
+            Self::Mapped(mapping) => mapping.as_ref(),
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WindowsFontMapping {
+    address: std::ptr::NonNull<u8>,
+    len: usize,
+    // Keep write sharing disabled until Drop unmaps the view.
+    _file: std::fs::File,
+}
+
+// SAFETY: A process-wide read-only view can be moved and unmapped on any thread.
+#[cfg(windows)]
+unsafe impl Send for WindowsFontMapping {}
+// SAFETY: The retained file handle excludes other writers and the view is read-only.
+#[cfg(windows)]
+unsafe impl Sync for WindowsFontMapping {}
+
+#[cfg(windows)]
+impl WindowsFontMapping {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        use std::{
+            io::{Error, ErrorKind},
+            os::windows::{
+                fs::OpenOptionsExt,
+                io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            },
+            ptr::{NonNull, null},
+        };
+        use windows_sys::Win32::{
+            Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ},
+            System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY},
+        };
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)?;
+        let len = file.metadata()?.len();
+        if len == 0 || len > isize::MAX as u64 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid font mapping length",
+            ));
+        }
+        let len = len as usize;
+
+        // SAFETY: The file is open for reads. Both optional pointers are null.
+        let mapping = unsafe {
+            CreateFileMappingW(file.as_raw_handle(), null(), PAGE_READONLY, 0, 0, null())
+        };
+        if mapping.is_null() {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: CreateFileMappingW returned a new handle that we own.
+        let mapping = unsafe { OwnedHandle::from_raw_handle(mapping) };
+        // SAFETY: The handle is live and the requested read-only view spans its file.
+        let view = unsafe { MapViewOfFile(mapping.as_raw_handle(), FILE_MAP_READ, 0, 0, len) };
+        let address = NonNull::new(view.Value.cast()).ok_or_else(Error::last_os_error)?;
+        // The view keeps the mapping object alive after its handle is closed.
+        Ok(Self {
+            address,
+            len,
+            _file: file,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl AsRef<[u8]> for WindowsFontMapping {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: The live view contains len initialized bytes and is read-only.
+        // The retained handle blocks writes to the backing file even if it is renamed.
+        unsafe { std::slice::from_raw_parts(self.address.as_ptr(), self.len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsFontMapping {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+
+        // SAFETY: This is the original base address of the view we own.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.address.as_ptr().cast(),
+            });
+        }
+    }
+}
+
+/// Installed collections have process lifetime. Each regional face borrows
+/// the same immutable backing for its file with its own face index.
 #[derive(Default)]
 struct SystemFonts {
-    collections: BTreeMap<std::path::PathBuf, Box<[u8]>>,
-    faces: BTreeMap<&'static str, (std::path::PathBuf, u32)>,
+    collections: BTreeMap<PathBuf, FontCollection>,
+    faces: BTreeMap<&'static str, (PathBuf, u32)>,
 }
 
 impl SystemFonts {
@@ -219,7 +335,7 @@ impl SystemFonts {
                 let Some(path) = fonts.load_collection(&path) else {
                     continue;
                 };
-                let bytes = &fonts.collections[&path];
+                let bytes = fonts.collections[&path].as_ref();
                 // egui panics on malformed fonts. Validate before registering.
                 let Ok(face) = ab_glyph::FontRef::try_from_slice_and_index(bytes, index) else {
                     continue;
@@ -241,10 +357,10 @@ impl SystemFonts {
         fonts
     }
 
-    fn load_collection(&mut self, path: &std::path::Path) -> Option<std::path::PathBuf> {
+    fn load_collection(&mut self, path: &Path) -> Option<PathBuf> {
         let path = path.canonicalize().ok()?;
         if !self.collections.contains_key(&path) {
-            let bytes = std::fs::read(&path).ok()?.into_boxed_slice();
+            let bytes = FontCollection::open(&path).ok()?;
             self.collections.insert(path.clone(), bytes);
         }
         Some(path)
@@ -266,8 +382,7 @@ pub(crate) fn system_font(code: &str) -> Option<egui::FontData> {
     SYSTEM_FONTS.font(code)
 }
 
-fn system_font_candidates(code: &str) -> Option<Vec<(std::path::PathBuf, u32)>> {
-    use std::path::PathBuf;
+fn system_font_candidates(code: &str) -> Option<Vec<(PathBuf, u32)>> {
     let mut candidates: Vec<(PathBuf, u32)> = Vec::new();
     #[cfg(windows)]
     {
