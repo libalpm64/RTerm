@@ -339,5 +339,6 @@
   "Current local folder": "현재 로컬 폴더",
   "Source folder": "원본 폴더",
   "Choose an existing destination folder": "기존 대상 폴더 선택",
-  "SFTP": "SFTP"
+  "SFTP": "SFTP",
+  "Uptime": "가동 시간"
 }

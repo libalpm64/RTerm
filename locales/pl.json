@@ -339,5 +339,6 @@
   "Current local folder": "Bieżący folder lokalny",
   "Source folder": "Folder źródłowy",
   "Choose an existing destination folder": "Wybierz istniejący folder docelowy",
-  "SFTP": "SFTP"
+  "SFTP": "SFTP",
+  "Uptime": "Czas pracy"
 }

@@ -15,6 +15,7 @@ async fn ssh_unicode_typing_ime_and_paste_round_trip() {
     struct Echo {
         pty: bool,
         locale: bool,
+        stats_channel: Option<ChannelId>,
     }
     impl server::Handler for Echo {
         type Error = russh::Error;
@@ -68,12 +69,38 @@ async fn ssh_unicode_typing_ime_and_paste_round_trip() {
             assert!(self.pty && self.locale);
             session.channel_success(id)
         }
+        async fn exec_request(
+            &mut self,
+            id: ChannelId,
+            command: &[u8],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            assert_eq!(command, b"sh -s");
+            self.stats_channel = Some(id);
+            session.channel_success(id)
+        }
+        async fn channel_eof(
+            &mut self,
+            id: ChannelId,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            if self.stats_channel == Some(id) {
+                session.data(id, Bytes::from_static(b"os=Linux\ncpu=28\n"))?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)?;
+            }
+            Ok(())
+        }
         async fn data(
             &mut self,
             id: ChannelId,
             data: &[u8],
             session: &mut server::Session,
         ) -> Result<(), Self::Error> {
+            if self.stats_channel == Some(id) {
+                return Ok(());
+            }
             // Echo byte by byte, including splits inside UTF-8 sequences.
             for &byte in data {
                 session.data(id, Bytes::copy_from_slice(&[byte]))?;
@@ -146,6 +173,13 @@ async fn ssh_unicode_typing_ime_and_paste_round_trip() {
     .unwrap();
     backend.writers.lock().unwrap().insert(id, writer);
     terminal.ssh_ready(&backend, terminal.size());
+    // Sample while the PTY is open. Its event stream must still contain only the typed bytes below.
+    let Ok(crate::backend::Reply::HostStats(stats)) =
+        crate::backend::host_stats::remote(&session, false).await
+    else {
+        panic!("expected stats from a separate SSH exec channel");
+    };
+    assert_eq!(stats.cpu, Some(28));
     let highlighter = Highlighter::new(false, "");
     for (bracketed, events_in, expected) in [
         (

@@ -339,5 +339,6 @@
   "Current local folder": "Current local folder",
   "Source folder": "Source folder",
   "Choose an existing destination folder": "Choose an existing destination folder",
-  "SFTP": "SFTP"
+  "SFTP": "SFTP",
+  "Uptime": "Uptime"
 }

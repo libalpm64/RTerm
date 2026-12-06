@@ -414,7 +414,8 @@ impl App {
             rect.top() + 0.5,
             Stroke::new(1.0_f32, t.border),
         );
-        let selected = if self.bottom_open && self.bottom_focus {
+        let bottom = self.bottom_open && self.bottom_focus && !self.file_workspace_active();
+        let selected = if bottom {
             self.bottom_shell.as_ref()
         } else {
             self.terminals
@@ -436,13 +437,16 @@ impl App {
         });
         let now = chrono::Local::now();
         let time = now.format("%m/%d/%Y %H:%M");
-        theme::label(
-            ui,
-            rect.with_max_x(rect.left() + 118.0).shrink2(vec2(8.0, 0.0)),
-            crate::i18n::tr(ui, state),
+        let state = ui.painter().layout_no_wrap(
+            crate::i18n::tr(ui, state).into(),
             t.chrome_font(10.0),
             t.muted,
-            Align2::LEFT_CENTER,
+        );
+        let state_width = state.size().x + 16.0;
+        ui.painter().galley(
+            pos2(rect.left() + 8.0, rect.center().y - state.size().y / 2.0),
+            state,
+            t.muted,
         );
         let about = rect.with_min_x(rect.right() - 58.0);
         if theme::button(
@@ -460,7 +464,8 @@ impl App {
         }
         let mut right = about.left() - 8.0;
         let mut fields = vec![time.to_string()];
-        if self.show_keys && !self.bottom_focus {
+        let keys = self.show_keys && !bottom;
+        if keys {
             fields.push("SSH Keys".into());
         } else if let Some(term) = selected {
             fields.push(term.name.clone());
@@ -471,6 +476,15 @@ impl App {
             }
             fields.push(format!("{} Mode", term.kind.title()));
         }
+        let mut occupied = rect.left() + state_width;
+        if let Some(term) =
+            selected.filter(|t| !keys && t.kind.is_ssh() && !t.closed && !t.starting())
+            && let Some(id) = term.endpoint
+            && let Some(tab) = self.ssh_tabs.get_mut(&term.tab)
+            && let Some(stats) = tab.host_stats.update(id, &self.backend)
+        {
+            occupied = host_stats::paint(ui, rect.with_min_x(occupied).with_max_x(right), t, stats);
+        }
         for field in fields {
             let font = t.chrome_font(10.0);
             let width = ui.fonts_mut(|fonts| {
@@ -480,7 +494,7 @@ impl App {
                     .x
             }) + 16.0;
             let left = right - width;
-            if left < rect.left() + 122.0 {
+            if left < occupied {
                 break;
             }
             theme::label(

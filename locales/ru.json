@@ -339,5 +339,6 @@
   "Current local folder": "Текущая локальная папка",
   "Source folder": "Исходная папка",
   "Choose an existing destination folder": "Выберите существующую папку назначения",
-  "SFTP": "SFTP"
+  "SFTP": "SFTP",
+  "Uptime": "Время работы"
 }

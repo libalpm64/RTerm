@@ -9,6 +9,7 @@ Rterm is a lightweight terminal emulator built with Rust and egui. I built this 
 * Telnet sessions
 * Serial sessions (experimental)
 * Automatic SSH reconnect and host key verification
+* Live OS, CPU, RAM, and uptime in the status bar for SSH and SFTP sessions with remote shell access
 * Built-in WireGuard, OpenVPN, SOCKS5, and HTTP proxy routing with per-session assignment
 * Session list with filtering and search
 * Tab management and resizable side panels

@@ -14,6 +14,7 @@ use crate::models::{SerialConfig, SshConfig, TelnetConfig};
 
 mod agent_shell;
 mod connection;
+pub(crate) mod host_stats;
 mod sftp;
 pub(crate) use sftp::transfer_bytes;
 
@@ -117,6 +118,10 @@ pub(crate) enum Command {
         size: PtySize,
     },
     Disconnect(u32),
+    HostStats {
+        id: u32,
+        windows: bool,
+    },
     AgentExec {
         id: u32,
         command: String,
@@ -150,6 +155,7 @@ pub(crate) enum Command {
 }
 
 pub(crate) enum Reply {
+    HostStats(host_stats::HostStats),
     Connected(u32),
     HostKey(crate::host_keys::Key),
     Files { path: String, entries: Vec<Entry> },
@@ -412,6 +418,19 @@ impl Worker {
                 }
                 continue;
             }
+            if let Command::HostStats { id, windows } = command {
+                let session = self.connections.get(&id).cloned();
+                let context = self.events.context.clone();
+                tokio::spawn(async move {
+                    let result = match session {
+                        Some(session) => host_stats::remote(&session, windows).await,
+                        None => Err("SSH session closed".into()),
+                    };
+                    let _ = reply.send(result);
+                    context.request_repaint();
+                });
+                continue;
+            }
             if let Command::AgentUpload {
                 id,
                 local,
@@ -625,6 +644,7 @@ impl Worker {
             | Command::AgentUploadInspect { .. }
             | Command::AgentShell { .. } => Err("Agent operation was not dispatched".into()),
             Command::Sftp { .. } => Err("SFTP operation was not dispatched".into()),
+            Command::HostStats { .. } => Err("Host stats request was not dispatched".into()),
         }
     }
 

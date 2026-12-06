@@ -1792,6 +1792,7 @@ mod agent_activity;
 mod agent_ui;
 #[cfg(feature = "benchmark")]
 pub(crate) mod benchmark;
+mod host_stats;
 mod host_trust;
 mod known_hosts;
 mod layout;

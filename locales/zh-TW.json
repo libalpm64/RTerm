@@ -339,5 +339,6 @@
   "Current local folder": "目前本機資料夾",
   "Source folder": "來源資料夾",
   "Choose an existing destination folder": "選擇現有目的地資料夾",
-  "SFTP": "SFTP"
+  "SFTP": "SFTP",
+  "Uptime": "運作時間"
 }

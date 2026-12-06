@@ -334,6 +334,9 @@ pub(crate) enum Icon {
     Trash,
     Key,
     Terminal,
+    Windows,
+    Linux,
+    Mac,
     Server,
     Network,
     Plug,
@@ -454,6 +457,74 @@ pub(crate) fn icon(ui: &egui::Ui, rect: Rect, glyph: Icon, color: Color32) {
             circle((8., 8.), 5.);
             path(&[(12., 12.), (21., 21.), (23., 19.)]);
             path(&[(17., 17.), (20., 14.)]);
+        }
+        Icon::Windows => {
+            for (x, y) in [(3., 3.), (13., 3.), (3., 13.), (13., 13.)] {
+                painter.rect_filled(
+                    Rect::from_two_pos(point((x, y)), point((x + 8., y + 8.))),
+                    0.0,
+                    Color32::from_rgb(0, 120, 212),
+                );
+            }
+        }
+        Icon::Linux => {
+            let feathers = Color32::from_rgb(38, 41, 46);
+            let gold = Color32::from_rgb(255, 188, 35);
+            let oval = |center, rx, ry, fill| {
+                painter.add(egui::Shape::ellipse_filled(
+                    point(center),
+                    vec2(rect.width() * rx / 24., rect.height() * ry / 24.),
+                    fill,
+                ));
+            };
+            // Keep the dark flippers visible against the terminal's black footer.
+            painter.add(egui::Shape::convex_polygon(
+                [
+                    (8., 8.),
+                    (16., 8.),
+                    (20., 13.),
+                    (22., 18.),
+                    (16., 20.),
+                    (8., 20.),
+                    (2., 18.),
+                    (4., 13.),
+                ]
+                .into_iter()
+                .map(point)
+                .collect(),
+                Color32::from_rgb(61, 65, 70),
+                Stroke::NONE,
+            ));
+            oval((12., 15.), 7.5, 7.5, feathers);
+            oval((12., 7.5), 5.6, 6.8, feathers);
+            oval((12., 15.5), 5.4, 6.3, Color32::WHITE);
+            for x in [9.5, 14.5] {
+                oval((x, 6.8), 1.8, 2.35, Color32::WHITE);
+                oval((x, 7.2), 0.75, 1.0, Color32::BLACK);
+            }
+            oval((12., 9.5), 3.3, 1.55, gold);
+            for x in [6.5, 17.5] {
+                oval((x, 21.), 4.2, 2.05, gold);
+            }
+        }
+        Icon::Mac => {
+            let face = Rect::from_two_pos(point((2., 2.)), point((22., 22.)));
+            painter.rect_filled(face, 2.0, Color32::from_rgb(175, 222, 255));
+            painter
+                .with_clip_rect(face.with_max_x(face.center().x))
+                .rect_filled(face, 2.0, Color32::from_rgb(47, 156, 247));
+            let ink = Stroke::new(rect.width() / 14., Color32::from_rgb(20, 55, 91));
+            for points in [
+                &[(13., 3.), (10., 13.), (13., 13.), (13., 20.)][..],
+                &[(7., 7.), (7., 9.)],
+                &[(17., 7.), (17., 9.)],
+                &[(6., 15.), (9., 17.), (14., 17.), (18., 15.)],
+            ] {
+                painter.add(egui::Shape::line(
+                    points.iter().copied().map(point).collect(),
+                    ink,
+                ));
+            }
         }
         Icon::Terminal => {
             path(&[(4., 5.), (10., 11.), (4., 17.)]);

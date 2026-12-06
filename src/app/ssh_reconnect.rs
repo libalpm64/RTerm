@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct SshTab {
+    pub(super) host_stats: host_stats::Status,
     pub(super) session_id: u32,
     pub(super) key: Option<crate::host_keys::Key>,
     profile: Profile,
@@ -13,6 +14,7 @@ pub(super) struct SshTab {
 impl SshTab {
     pub(super) fn new(profile: Profile) -> Self {
         Self {
+            host_stats: Default::default(),
             session_id: crate::backend::next_session_id(),
             key: None,
             profile,

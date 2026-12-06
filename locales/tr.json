@@ -339,5 +339,6 @@
   "Current local folder": "Geçerli yerel klasör",
   "Source folder": "Kaynak klasör",
   "Choose an existing destination folder": "Var olan bir hedef klasör seçin",
-  "SFTP": "SFTP"
+  "SFTP": "SFTP",
+  "Uptime": "Çalışma süresi"
 }

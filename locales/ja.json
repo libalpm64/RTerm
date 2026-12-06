@@ -339,5 +339,6 @@
   "Current local folder": "現在のローカルフォルダー",
   "Source folder": "元のフォルダー",
   "Choose an existing destination folder": "既存の保存先フォルダーを選択",
-  "SFTP": "SFTP"
+  "SFTP": "SFTP",
+  "Uptime": "稼働時間"
 }
