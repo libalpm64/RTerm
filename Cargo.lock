@@ -3926,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "rterm"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "ab_glyph",
  "alacritty_terminal",

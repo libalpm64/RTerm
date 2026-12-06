@@ -103,7 +103,9 @@ pub fn parse_cidr(input: &str) -> Result<ParsedCidr, String> {
             IpAddr::V6(_) => 128,
         };
         if prefix_len > max_prefix {
-            return Err(format!("Prefix length /{prefix_len} out of range for {addr}"));
+            return Err(format!(
+                "Prefix length /{prefix_len} out of range for {addr}"
+            ));
         }
         Ok(ParsedCidr { addr, prefix_len })
     } else {

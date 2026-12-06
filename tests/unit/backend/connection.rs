@@ -117,8 +117,7 @@ async fn ssh_unicode_typing_ime_and_paste_round_trip() {
         keepalive: 0,
         route: Default::default(),
     };
-    let SshConnection::Connected(session) =
-        connect_ssh(config, Some(trusted), None).await.unwrap()
+    let SshConnection::Connected(session) = connect_ssh(config, Some(trusted), None).await.unwrap()
     else {
         panic!("fixture host must be trusted");
     };
@@ -255,7 +254,11 @@ async fn ssh_connects_through_authenticated_socks5_vpn_manager() {
     struct AcceptAuth;
     impl server::Handler for AcceptAuth {
         type Error = russh::Error;
-        async fn auth_password(&mut self, user: &str, pass: &str) -> Result<server::Auth, Self::Error> {
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            pass: &str,
+        ) -> Result<server::Auth, Self::Error> {
             if user == "fixture" && pass == "fixture" {
                 Ok(server::Auth::Accept)
             } else {
@@ -321,10 +324,8 @@ async fn ssh_connects_through_authenticated_socks5_vpn_manager() {
         client.read_exact(&mut ip).await.unwrap();
         let mut port_b = [0u8; 2];
         client.read_exact(&mut port_b).await.unwrap();
-        let dst = std::net::SocketAddrV4::new(
-            std::net::Ipv4Addr::from(ip),
-            u16::from_be_bytes(port_b),
-        );
+        let dst =
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::from(ip), u16::from_be_bytes(port_b));
         let mut upstream = tokio::net::TcpStream::connect(dst).await.unwrap();
         client
             .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
@@ -371,7 +372,9 @@ async fn ssh_connects_through_authenticated_socks5_vpn_manager() {
         keepalive: 0,
         route: ConnectionRoute::Profile("socks-test".into()),
     };
-    let result = connect_ssh(config, Some(trusted), Some(running)).await.unwrap();
+    let result = connect_ssh(config, Some(trusted), Some(running))
+        .await
+        .unwrap();
     assert!(matches!(result, SshConnection::Connected(_)));
 
     proxy_task.abort();
@@ -381,7 +384,10 @@ async fn ssh_connects_through_authenticated_socks5_vpn_manager() {
 #[tokio::test]
 #[ignore = "manual live WireGuard test; set RTERM_TEST_WG_CONF, RTERM_TEST_SSH_HOST, RTERM_TEST_SSH_PORT"]
 async fn live_wireguard_rterm_vpn_reaches_firewalled_ssh_hostkey() {
-    use crate::{models::ConnectionRoute, vpn::{VpnManager, parse_wireguard_conf}};
+    use crate::{
+        models::ConnectionRoute,
+        vpn::{VpnManager, parse_wireguard_conf},
+    };
     use eframe::egui;
 
     let conf_path = std::env::var("RTERM_TEST_WG_CONF")
@@ -426,12 +432,15 @@ async fn live_wireguard_rterm_vpn_reaches_firewalled_ssh_hostkey() {
         keepalive: 0,
         route: ConnectionRoute::Profile(profile_id),
     };
-    let conn = connect_ssh(config, None, Some(running))
-        .await
-        .expect("connect_ssh through rterm-vpn.exe must complete SSH KEX and return server host key");
+    let conn = connect_ssh(config, None, Some(running)).await.expect(
+        "connect_ssh through rterm-vpn.exe must complete SSH KEX and return server host key",
+    );
     match conn {
         SshConnection::HostKey(key) => {
-            eprintln!("VERIFIED SSH HOST KEY THROUGH RTERM-VPN: {} {}", key.algorithm, key.fingerprint);
+            eprintln!(
+                "VERIFIED SSH HOST KEY THROUGH RTERM-VPN: {} {}",
+                key.algorithm, key.fingerprint
+            );
         }
         SshConnection::Connected(_) => panic!("expected HostKey prompt when trusted=None"),
     }

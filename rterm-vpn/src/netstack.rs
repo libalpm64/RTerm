@@ -124,7 +124,9 @@ impl NetStackHandle {
                     }
                 }
             }
-            return Err(format!("Could not resolve '{host}' via tunnel DNS: {last_err}"));
+            return Err(format!(
+                "Could not resolve '{host}' via tunnel DNS: {last_err}"
+            ));
         }
 
         // Fallback when the tunnel profile does not specify any DNS servers.
@@ -367,7 +369,8 @@ async fn run_netstack(
                     }
                 } else if matches!(state, tcp::State::Closed | tcp::State::TimeWait) {
                     if let Some(reply) = session.connect_reply.take() {
-                        let _ = reply.send(Err("refused: remote host refused TCP connection".into()));
+                        let _ =
+                            reply.send(Err("refused: remote host refused TCP connection".into()));
                     }
                     sock.abort();
                     to_remove_tcp.push(handle);
@@ -446,8 +449,10 @@ async fn run_netstack(
                     }
                 }
 
-                if matches!(state, tcp::State::CloseWait | tcp::State::Closed | tcp::State::TimeWait)
-                    && !sock.can_recv()
+                if matches!(
+                    state,
+                    tcp::State::CloseWait | tcp::State::Closed | tcp::State::TimeWait
+                ) && !sock.can_recv()
                 {
                     // Drop to_app sender so the SOCKS5 client observes EOF.
                     session.to_app.take();

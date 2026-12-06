@@ -873,9 +873,7 @@ pub(crate) fn load_public_vpn_profiles() -> Vec<crate::vpn::VpnProfile> {
         .unwrap_or_default()
 }
 
-pub(crate) fn save_public_vpn_profiles(
-    profiles: &[crate::vpn::VpnProfile],
-) -> Result<(), String> {
+pub(crate) fn save_public_vpn_profiles(profiles: &[crate::vpn::VpnProfile]) -> Result<(), String> {
     let stripped: Vec<_> = profiles
         .iter()
         .map(crate::vpn::VpnProfile::without_credentials)
@@ -1350,7 +1348,10 @@ pub(crate) fn delete_vault() -> Result<(), String> {
 
 pub(crate) fn load_all_settings() -> std::collections::HashMap<String, String> {
     let path = get_settings_path();
-    let Some(bytes) = read_private_config_file(&path, MAX_CONFIG_FILE).ok().flatten() else {
+    let Some(bytes) = read_private_config_file(&path, MAX_CONFIG_FILE)
+        .ok()
+        .flatten()
+    else {
         return std::collections::HashMap::new();
     };
     let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) else {

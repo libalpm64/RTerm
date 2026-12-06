@@ -14,7 +14,9 @@ impl App {
         theme::band(ui, rect, t.bg, Some(t.border));
         let mut x = rect.left();
         let mut action = None;
-        for name in ["File", "Edit", "View", "Session", "SSH Keys", "VPN", "Help", "AI"] {
+        for name in [
+            "File", "Edit", "View", "Session", "SSH Keys", "VPN", "Help", "AI",
+        ] {
             let title = crate::i18n::tr(ui, name);
             let font = t.chrome_font(12.0);
             let width = theme::text_width(ui, title, font.clone()) + 14.0;

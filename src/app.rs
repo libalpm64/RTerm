@@ -725,7 +725,10 @@ impl App {
         }
     }
 
-    pub(crate) fn add_vpn_profile(&mut self, profile: crate::vpn::VpnProfile) -> Result<(), String> {
+    pub(crate) fn add_vpn_profile(
+        &mut self,
+        profile: crate::vpn::VpnProfile,
+    ) -> Result<(), String> {
         profile.validate()?;
         self.vpn_profiles.push(profile);
         self.save_vpn_profiles()
@@ -736,7 +739,9 @@ impl App {
         self.vpn_profiles.retain(|p| p.id != id);
         let mut sessions_changed = false;
         for profile in &mut self.profiles {
-            if profile.network_route() == Some(&crate::models::ConnectionRoute::Profile(id.to_owned())) {
+            if profile.network_route()
+                == Some(&crate::models::ConnectionRoute::Profile(id.to_owned()))
+            {
                 profile.set_network_route(crate::models::ConnectionRoute::UseActive);
                 sessions_changed = true;
             }
@@ -891,10 +896,16 @@ impl App {
                 {
                     let note = match running.status() {
                         crate::vpn::VpnStatus::Ready { .. } => {
-                            format!("\x1b[90m[Routing via VPN: {}]\x1b[0m\r\n", running.profile_name)
+                            format!(
+                                "\x1b[90m[Routing via VPN: {}]\x1b[0m\r\n",
+                                running.profile_name
+                            )
                         }
                         _ => {
-                            format!("\x1b[90m[Auto-connecting VPN: {}…]\x1b[0m\r\n", running.profile_name)
+                            format!(
+                                "\x1b[90m[Auto-connecting VPN: {}…]\x1b[0m\r\n",
+                                running.profile_name
+                            )
                         }
                     };
                     terminal.receive(note.as_bytes());
@@ -938,10 +949,16 @@ impl App {
                 {
                     let note = match running.status() {
                         crate::vpn::VpnStatus::Ready { .. } => {
-                            format!("\x1b[90m[Routing via VPN: {}]\x1b[0m\r\n", running.profile_name)
+                            format!(
+                                "\x1b[90m[Routing via VPN: {}]\x1b[0m\r\n",
+                                running.profile_name
+                            )
                         }
                         _ => {
-                            format!("\x1b[90m[Auto-connecting VPN: {}…]\x1b[0m\r\n", running.profile_name)
+                            format!(
+                                "\x1b[90m[Auto-connecting VPN: {}…]\x1b[0m\r\n",
+                                running.profile_name
+                            )
                         }
                     };
                     terminal.receive(note.as_bytes());

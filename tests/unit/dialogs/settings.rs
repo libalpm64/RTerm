@@ -348,9 +348,9 @@ fn settings_sidebar_reaches_header_edge_and_aligns_labels() {
 
 #[test]
 fn vpn_manager_and_connect_dialog_have_no_text_overlap() {
-    use std::collections::BTreeSet;
     use crate::models::{Connection, ConnectionRoute, Profile, SshConfig};
     use crate::vpn::{VpnKind, VpnManager, VpnProfile};
+    use std::collections::BTreeSet;
 
     let ctx = egui::Context::default();
     theme::install_fonts(&ctx);
@@ -390,7 +390,12 @@ fn vpn_manager_and_connect_dialog_have_no_text_overlap() {
             },
         },
     ];
-    let make_ssh = |name: &str, host: &str, port: u16, user: &str, folder: Option<&str>, route: ConnectionRoute| Profile {
+    let make_ssh = |name: &str,
+                    host: &str,
+                    port: u16,
+                    user: &str,
+                    folder: Option<&str>,
+                    route: ConnectionRoute| Profile {
         name: name.into(),
         folder: folder.map(str::to_owned),
         connection: Connection::Ssh {
@@ -413,17 +418,82 @@ fn vpn_manager_and_connect_dialog_have_no_text_overlap() {
         },
     };
     let sessions = vec![
-        make_ssh("root@195.206.234.134", "195.206.234.134", 22, "root", None, ConnectionRoute::UseActive),
-        make_ssh("192.168.4.201", "192.168.4.201", 22, "root", Some("Home Lab"), ConnectionRoute::UseActive),
-        make_ssh("Alexa", "51.81.135.242", 22, "root", Some("Production"), ConnectionRoute::Profile("miami".into())),
-        make_ssh("Miami Xera", "miami-1.xera.ca", 22, "debian", Some("Production"), ConnectionRoute::Profile("miami".into())),
-        make_ssh("armoredvm", "23.27.230.10", 22, "root", None, ConnectionRoute::UseActive),
-        make_ssh("Chicago Xera", "170.39.178.186", 22, "root", Some("Production"), ConnectionRoute::UseActive),
-        make_ssh("Freak Hosting Dallas", "151.244.233.100", 22, "root", None, ConnectionRoute::UseActive),
-        make_ssh("Nate #2", "192.168.2.17", 8038, "root", Some("Home Lab"), ConnectionRoute::Profile("nate".into())),
-        make_ssh("OVH France", "51.91.10.22", 22, "debian", Some("Production"), ConnectionRoute::UseActive),
+        make_ssh(
+            "root@195.206.234.134",
+            "195.206.234.134",
+            22,
+            "root",
+            None,
+            ConnectionRoute::UseActive,
+        ),
+        make_ssh(
+            "192.168.4.201",
+            "192.168.4.201",
+            22,
+            "root",
+            Some("Home Lab"),
+            ConnectionRoute::UseActive,
+        ),
+        make_ssh(
+            "Alexa",
+            "51.81.135.242",
+            22,
+            "root",
+            Some("Production"),
+            ConnectionRoute::Profile("miami".into()),
+        ),
+        make_ssh(
+            "Miami Xera",
+            "miami-1.xera.ca",
+            22,
+            "debian",
+            Some("Production"),
+            ConnectionRoute::Profile("miami".into()),
+        ),
+        make_ssh(
+            "armoredvm",
+            "23.27.230.10",
+            22,
+            "root",
+            None,
+            ConnectionRoute::UseActive,
+        ),
+        make_ssh(
+            "Chicago Xera",
+            "170.39.178.186",
+            22,
+            "root",
+            Some("Production"),
+            ConnectionRoute::UseActive,
+        ),
+        make_ssh(
+            "Freak Hosting Dallas",
+            "151.244.233.100",
+            22,
+            "root",
+            None,
+            ConnectionRoute::UseActive,
+        ),
+        make_ssh(
+            "Nate #2",
+            "192.168.2.17",
+            8038,
+            "root",
+            Some("Home Lab"),
+            ConnectionRoute::Profile("nate".into()),
+        ),
+        make_ssh(
+            "OVH France",
+            "51.91.10.22",
+            22,
+            "debian",
+            Some("Production"),
+            ConnectionRoute::UseActive,
+        ),
     ];
-    let folders: BTreeSet<String> = ["Home Lab".into(), "Production".into()].into_iter().collect();
+    let folders: BTreeSet<String> = ["Home Lab".into(), "Production".into()]
+        .into_iter()
+        .collect();
 
     let mut manager = VpnManager::default();
     manager.test_insert_ready("nate", "Nates House", Some("10.66.66.8, fd42:42:42::8"));
@@ -488,21 +558,41 @@ fn vpn_manager_and_connect_dialog_have_no_text_overlap() {
     // 1. Main VPN & Proxy Manager table view (with 1 profile selected)
     let mut modal = super::super::VpnManagerModal::new(String::new());
     modal.test_select_profile("nate");
-    render_view(&mut renderer, "vpn_manager_profiles", vec2(860.0, 580.0), &mut modal);
+    render_view(
+        &mut renderer,
+        "vpn_manager_profiles",
+        vec2(860.0, 580.0),
+        &mut modal,
+    );
 
     // 2. Assign Servers table view
     modal.test_open_assign_servers("nate");
-    render_view(&mut renderer, "vpn_manager_assign_servers", vec2(860.0, 580.0), &mut modal);
+    render_view(
+        &mut renderer,
+        "vpn_manager_assign_servers",
+        vec2(860.0, 580.0),
+        &mut modal,
+    );
 
     // 3. Add VPN / Proxy profile view
     modal.open_add();
-    render_view(&mut renderer, "vpn_manager_add", vec2(860.0, 580.0), &mut modal);
+    render_view(
+        &mut renderer,
+        "vpn_manager_add",
+        vec2(860.0, 580.0),
+        &mut modal,
+    );
 
     // 4. Confirm Remove view
     modal.test_select_profile("nate");
     modal.test_select_profile("corp");
     modal.test_open_confirm_remove();
-    render_view(&mut renderer, "vpn_manager_remove", vec2(860.0, 580.0), &mut modal);
+    render_view(
+        &mut renderer,
+        "vpn_manager_remove",
+        vec2(860.0, 580.0),
+        &mut modal,
+    );
 
     // 5. Connect / Edit Session dialog with Use VPN enabled
     let settings = Settings::benchmark_defaults();
@@ -515,13 +605,22 @@ fn vpn_manager_and_connect_dialog_have_no_text_overlap() {
         });
     };
     let out5 = if let Some(dir) = &preview_dir {
-        renderer.render_to_png(&ctx, vec2(560.0, 800.0), 1.5, &dir.join("connect_vpn.png"), |ctx| {
-            render_connect(ctx, &mut connect_form);
-        })
+        renderer.render_to_png(
+            &ctx,
+            vec2(560.0, 800.0),
+            1.5,
+            &dir.join("connect_vpn.png"),
+            |ctx| {
+                render_connect(ctx, &mut connect_form);
+            },
+        )
     } else {
         ctx.run_test_pass(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 800.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(560.0, 800.0),
+                )),
                 ..Default::default()
             },
             |ctx| render_connect(ctx, &mut connect_form),
@@ -575,13 +674,22 @@ fn vpn_manager_and_connect_dialog_have_no_text_overlap() {
         });
     };
     let out6 = if let Some(dir) = &preview_dir {
-        renderer.render_to_png(&ctx, vec2(480.0, 280.0), 1.5, &dir.join("lock_screen.png"), |ctx| {
-            render_lock(ctx, &mut lock_password);
-        })
+        renderer.render_to_png(
+            &ctx,
+            vec2(480.0, 280.0),
+            1.5,
+            &dir.join("lock_screen.png"),
+            |ctx| {
+                render_lock(ctx, &mut lock_password);
+            },
+        )
     } else {
         ctx.run_test_pass(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 280.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(480.0, 280.0),
+                )),
                 ..Default::default()
             },
             |ctx| render_lock(ctx, &mut lock_password),
@@ -609,9 +717,9 @@ fn vpn_manager_and_connect_dialog_have_no_text_overlap() {
 
 #[test]
 fn vpn_manager_scales_to_hundreds_of_servers_and_profiles() {
-    use std::collections::BTreeSet;
     use crate::models::{Connection, ConnectionRoute, Profile, SshConfig};
     use crate::vpn::{VpnKind, VpnManager, VpnProfile};
+    use std::collections::BTreeSet;
 
     let ctx = egui::Context::default();
     theme::install_fonts(&ctx);
@@ -670,7 +778,10 @@ fn vpn_manager_scales_to_hundreds_of_servers_and_profiles() {
     for _ in 0..2 {
         ctx.run_test_pass(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 620.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(900.0, 620.0),
+                )),
                 ..Default::default()
             },
             |ctx| {
@@ -682,7 +793,10 @@ fn vpn_manager_scales_to_hundreds_of_servers_and_profiles() {
     for _ in 0..10 {
         ctx.run_test_pass(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 620.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(900.0, 620.0),
+                )),
                 ..Default::default()
             },
             |ctx| {
@@ -697,7 +811,10 @@ fn vpn_manager_scales_to_hundreds_of_servers_and_profiles() {
     for _ in 0..10 {
         ctx.run_test_pass(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 620.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(900.0, 620.0),
+                )),
                 ..Default::default()
             },
             |ctx| {
@@ -710,6 +827,12 @@ fn vpn_manager_scales_to_hundreds_of_servers_and_profiles() {
         "UI STRESS OK (100 VPNs x 1000 servers x 20 folders): profiles={profiles_ms:.2}ms/frame, assign_servers={servers_ms:.2}ms/frame"
     );
     // Even unoptimized debug builds should stay responsive with virtualized show_rows.
-    assert!(profiles_ms < 250.0, "profiles view too slow: {profiles_ms:.2}ms");
-    assert!(servers_ms < 250.0, "assign servers view too slow: {servers_ms:.2}ms");
+    assert!(
+        profiles_ms < 250.0,
+        "profiles view too slow: {profiles_ms:.2}ms"
+    );
+    assert!(
+        servers_ms < 250.0,
+        "assign servers view too slow: {servers_ms:.2}ms"
+    );
 }

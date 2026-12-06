@@ -169,7 +169,8 @@ async fn handle_client(
                 .read_exact(&mut domain)
                 .await
                 .map_err(|e| e.to_string())?;
-            let host = String::from_utf8(domain).map_err(|_| "Invalid UTF-8 hostname".to_string())?;
+            let host =
+                String::from_utf8(domain).map_err(|_| "Invalid UTF-8 hostname".to_string())?;
             match stack.resolve_host(&host).await {
                 Ok(ip) => ip,
                 Err(err) => {

@@ -88,8 +88,8 @@ async fn socks5_handshake(
     target_host: &str,
     target_port: u16,
 ) -> Result<(), String> {
-    let has_auth = username.is_some_and(|u| !u.is_empty())
-        || password.is_some_and(|p| !p.is_empty());
+    let has_auth =
+        username.is_some_and(|u| !u.is_empty()) || password.is_some_and(|p| !p.is_empty());
 
     // 1. Method negotiation
     if has_auth {
@@ -193,7 +193,10 @@ async fn socks5_handshake(
         return Err("Invalid SOCKS5 CONNECT reply version".into());
     }
     if header[1] != 0x00 {
-        return Err(format!("SOCKS5 proxy error: {}", socks5_reply_reason(header[1])));
+        return Err(format!(
+            "SOCKS5 proxy error: {}",
+            socks5_reply_reason(header[1])
+        ));
     }
     match header[3] {
         0x01 => {
@@ -223,7 +226,9 @@ async fn socks5_handshake(
                 .map_err(|e| format!("SOCKS5 reply truncated: {e}"))?;
         }
         other => {
-            return Err(format!("SOCKS5 reply has unknown address type 0x{other:02x}"));
+            return Err(format!(
+                "SOCKS5 reply has unknown address type 0x{other:02x}"
+            ));
         }
     }
     Ok(())

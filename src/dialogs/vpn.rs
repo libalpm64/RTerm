@@ -147,9 +147,10 @@ impl AddDraft {
                 } else {
                     self.name.trim().to_owned()
                 };
-                let username = (!self.username.trim().is_empty())
-                    .then(|| self.username.trim().to_owned());
-                let password = (!self.password.is_empty()).then(|| self.password.as_str().to_owned());
+                let username =
+                    (!self.username.trim().is_empty()).then(|| self.username.trim().to_owned());
+                let password =
+                    (!self.password.is_empty()).then(|| self.password.as_str().to_owned());
                 let kind = if self.mode == AddMode::Socks5 {
                     VpnKind::Socks5 {
                         host: host.to_owned(),
@@ -273,60 +274,61 @@ impl VpnManagerModal {
         let mut close_requested = false;
         let mut action = VpnUiAction::None;
 
-        let response = egui::Modal::new(egui::Id::unique("vpn-proxy-manager")).show(context, |ui| {
-            egui::Resize::default()
-                .id_salt("vpn-manager-size")
-                .default_size(vec2(820.0, 500.0).min(max))
-                .min_size(vec2(540.0, 340.0).min(max))
-                .max_size(max)
-                .with_stroke(false)
-                .show(ui, |ui| {
-                    egui::Frame::new().inner_margin(10.0).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_height(ui.available_height());
-                        match self.view.clone() {
-                            View::Profiles => {
-                                let (close, act) = self.show_profiles(
-                                    ui,
-                                    t,
-                                    vpn_profiles,
-                                    sessions,
-                                    manager,
-                                    vault_unlocked,
-                                );
-                                close_requested = close;
-                                action = act;
-                            }
-                            View::Add => {
-                                action = self.show_add(ui, t);
-                            }
-                            View::AssignServers(target_id) => {
-                                if let Some(profile) =
-                                    vpn_profiles.iter().find(|p| p.id == target_id)
-                                {
-                                    action = self.show_assign_servers(
+        let response =
+            egui::Modal::new(egui::Id::unique("vpn-proxy-manager")).show(context, |ui| {
+                egui::Resize::default()
+                    .id_salt("vpn-manager-size")
+                    .default_size(vec2(820.0, 500.0).min(max))
+                    .min_size(vec2(540.0, 340.0).min(max))
+                    .max_size(max)
+                    .with_stroke(false)
+                    .show(ui, |ui| {
+                        egui::Frame::new().inner_margin(10.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_height(ui.available_height());
+                            match self.view.clone() {
+                                View::Profiles => {
+                                    let (close, act) = self.show_profiles(
                                         ui,
                                         t,
-                                        profile,
                                         vpn_profiles,
                                         sessions,
-                                        session_folders,
+                                        manager,
+                                        vault_unlocked,
                                     );
-                                } else {
-                                    self.view = View::Profiles;
+                                    close_requested = close;
+                                    action = act;
+                                }
+                                View::Add => {
+                                    action = self.show_add(ui, t);
+                                }
+                                View::AssignServers(target_id) => {
+                                    if let Some(profile) =
+                                        vpn_profiles.iter().find(|p| p.id == target_id)
+                                    {
+                                        action = self.show_assign_servers(
+                                            ui,
+                                            t,
+                                            profile,
+                                            vpn_profiles,
+                                            sessions,
+                                            session_folders,
+                                        );
+                                    } else {
+                                        self.view = View::Profiles;
+                                    }
+                                }
+                                View::ConfirmRemove => {
+                                    action =
+                                        self.show_confirm_remove(ui, t, vpn_profiles, sessions);
+                                }
+                                View::Advanced => {
+                                    action = self.show_advanced(ui, t);
                                 }
                             }
-                            View::ConfirmRemove => {
-                                action =
-                                    self.show_confirm_remove(ui, t, vpn_profiles, sessions);
-                            }
-                            View::Advanced => {
-                                action = self.show_advanced(ui, t);
-                            }
-                        }
-                    });
-                })
-        });
+                        });
+                    })
+            });
 
         if close_requested {
             return (true, action);
@@ -542,7 +544,9 @@ impl VpnManagerModal {
             egui::UiBuilder::new()
                 .id_salt("vpn-profiles-master-check")
                 .max_rect(check_cell)
-                .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::LeftToRight,
+                )),
         );
         if check_ui
             .add(egui::Checkbox::without_text(&mut master_checked))
@@ -563,12 +567,10 @@ impl VpnManagerModal {
         // Sortable column header segments
         let mut col_x = header_rect.left() + check_w;
         for ((column, label), col_w) in ProfileSort::COLUMNS.into_iter().zip(widths) {
-            let cell = egui::Rect::from_min_size(pos2(col_x, header_rect.top()), vec2(col_w, header_h));
-            ui.painter().vline(
-                cell.left(),
-                cell.y_range(),
-                Stroke::new(1.0_f32, t.border),
-            );
+            let cell =
+                egui::Rect::from_min_size(pos2(col_x, header_rect.top()), vec2(col_w, header_h));
+            ui.painter()
+                .vline(cell.left(), cell.y_range(), Stroke::new(1.0_f32, t.border));
             let resp = ui.interact(
                 cell,
                 ui.scope_id().with(("vpn-prof-col", label)),
@@ -644,7 +646,9 @@ impl VpnManagerModal {
                     egui::UiBuilder::new()
                         .id_salt(("vpn-row-cb", &row.id))
                         .max_rect(r_check)
-                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                        .layout(egui::Layout::centered_and_justified(
+                            egui::Direction::LeftToRight,
+                        )),
                 );
                 let cb_changed = cb_ui
                     .add(egui::Checkbox::without_text(&mut checked))
@@ -669,8 +673,22 @@ impl VpnManagerModal {
                     3 => t.red,
                     _ => t.text,
                 };
-                table_cell_label(ui, name_cell, &row.name, t.chrome_font(12.0), name_color, &row.name);
-                table_cell_label(ui, proto_cell, row.protocol, t.chrome_font(12.0), t.muted, row.protocol);
+                table_cell_label(
+                    ui,
+                    name_cell,
+                    &row.name,
+                    t.chrome_font(12.0),
+                    name_color,
+                    &row.name,
+                );
+                table_cell_label(
+                    ui,
+                    proto_cell,
+                    row.protocol,
+                    t.chrome_font(12.0),
+                    t.muted,
+                    row.protocol,
+                );
                 table_cell_label(
                     ui,
                     endpoint_cell,
@@ -697,7 +715,11 @@ impl VpnManagerModal {
                     servers_cell.shrink2(vec2(8.0, 0.0)),
                     &servers_text,
                     t.chrome_font(12.0),
-                    if row.assigned_count > 0 { t.text } else { t.muted },
+                    if row.assigned_count > 0 {
+                        t.text
+                    } else {
+                        t.muted
+                    },
                     Align2::LEFT_CENTER,
                 );
 
@@ -770,33 +792,36 @@ impl VpnManagerModal {
                     .get(profile.id.as_str())
                     .copied()
                     .unwrap_or(0);
-                let (status_rank, status_text, status_tooltip) = match manager.status_of(&profile.id)
-                {
-                    Some(VpnStatus::Ready {
-                        tunnel_ip: Some(ip),
-                        ..
-                    }) => {
-                        let primary_ip = ip.split(',').next().unwrap_or(&ip).trim();
-                        (
-                            2u8,
-                            format!("Connected · {primary_ip}"),
-                            format!("Connected — Tunnel IP: {ip}"),
-                        )
-                    }
-                    Some(VpnStatus::Ready { .. }) => {
-                        (2u8, "Connected".into(), "Connected (in use)".into())
-                    }
-                    Some(VpnStatus::Connecting(detail)) => (
-                        1u8,
-                        "Connecting…".to_owned(),
-                        format!("Connecting: {detail}"),
-                    ),
-                    Some(VpnStatus::Failed(err)) => (3u8, format!("Error: {err}"), err),
-                    None => (0u8, "Idle".into(), "Connects automatically when a session opens".into()),
-                };
-                let search =
-                    format!("{} {} {} {}", profile.name, protocol, endpoint, status_text)
-                        .to_lowercase();
+                let (status_rank, status_text, status_tooltip) =
+                    match manager.status_of(&profile.id) {
+                        Some(VpnStatus::Ready {
+                            tunnel_ip: Some(ip),
+                            ..
+                        }) => {
+                            let primary_ip = ip.split(',').next().unwrap_or(&ip).trim();
+                            (
+                                2u8,
+                                format!("Connected · {primary_ip}"),
+                                format!("Connected — Tunnel IP: {ip}"),
+                            )
+                        }
+                        Some(VpnStatus::Ready { .. }) => {
+                            (2u8, "Connected".into(), "Connected (in use)".into())
+                        }
+                        Some(VpnStatus::Connecting(detail)) => (
+                            1u8,
+                            "Connecting…".to_owned(),
+                            format!("Connecting: {detail}"),
+                        ),
+                        Some(VpnStatus::Failed(err)) => (3u8, format!("Error: {err}"), err),
+                        None => (
+                            0u8,
+                            "Idle".into(),
+                            "Connects automatically when a session opens".into(),
+                        ),
+                    };
+                let search = format!("{} {} {} {}", profile.name, protocol, endpoint, status_text)
+                    .to_lowercase();
                 if !query.split_whitespace().all(|word| search.contains(word)) {
                     return None;
                 }
@@ -907,13 +932,14 @@ impl VpnManagerModal {
                 continue;
             };
             total_routable += 1;
-            let assigned_here =
-                matches!(route, ConnectionRoute::Profile(id) if id == &target.id);
+            let assigned_here = matches!(route, ConnectionRoute::Profile(id) if id == &target.id);
             if assigned_here {
                 total_assigned += 1;
             }
             if let Some(folder) = s.folder.as_deref() {
-                let entry = folder_stats.entry(folder).or_insert_with(|| (0, Vec::new()));
+                let entry = folder_stats
+                    .entry(folder)
+                    .or_insert_with(|| (0, Vec::new()));
                 if assigned_here {
                     entry.0 += 1;
                 }
@@ -1015,7 +1041,9 @@ impl VpnManagerModal {
             egui::UiBuilder::new()
                 .id_salt(("vpn-servers-master-check", &target.id))
                 .max_rect(check_cell)
-                .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::LeftToRight,
+                )),
         );
         if check_ui
             .add(egui::Checkbox::without_text(&mut master_assigned))
@@ -1041,12 +1069,10 @@ impl VpnManagerModal {
 
         let mut col_x = header_rect.left() + check_w;
         for ((column, label), col_w) in ServerSort::COLUMNS.into_iter().zip(widths) {
-            let cell = egui::Rect::from_min_size(pos2(col_x, header_rect.top()), vec2(col_w, header_h));
-            ui.painter().vline(
-                cell.left(),
-                cell.y_range(),
-                Stroke::new(1.0_f32, t.border),
-            );
+            let cell =
+                egui::Rect::from_min_size(pos2(col_x, header_rect.top()), vec2(col_w, header_h));
+            ui.painter()
+                .vline(cell.left(), cell.y_range(), Stroke::new(1.0_f32, t.border));
             let resp = ui.interact(
                 cell,
                 ui.scope_id().with(("vpn-srv-col", label)),
@@ -1123,7 +1149,9 @@ impl VpnManagerModal {
                     egui::UiBuilder::new()
                         .id_salt(("vpn-srv-cb", row.index))
                         .max_rect(r_check)
-                        .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                        .layout(egui::Layout::centered_and_justified(
+                            egui::Direction::LeftToRight,
+                        )),
                 );
                 let cb_changed = cb_ui
                     .add(egui::Checkbox::without_text(&mut checked))
@@ -1140,7 +1168,14 @@ impl VpnManagerModal {
                 let folder_cell = cell_rect(&mut x, widths[2]);
                 let route_cell = cell_rect(&mut x, widths[3]);
 
-                table_cell_label(ui, name_cell, &row.name, t.chrome_font(12.0), t.text, &row.name);
+                table_cell_label(
+                    ui,
+                    name_cell,
+                    &row.name,
+                    t.chrome_font(12.0),
+                    t.text,
+                    &row.name,
+                );
                 table_cell_label(
                     ui,
                     addr_cell,
@@ -1246,11 +1281,11 @@ impl VpnManagerModal {
                 ServerSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                 ServerSort::Address => a.address.cmp(&b.address),
                 ServerSort::Folder => a.folder.to_lowercase().cmp(&b.folder.to_lowercase()),
-                ServerSort::Route => a
-                    .assigned_here
-                    .cmp(&b.assigned_here)
-                    .reverse()
-                    .then(a.route_label.to_lowercase().cmp(&b.route_label.to_lowercase())),
+                ServerSort::Route => a.assigned_here.cmp(&b.assigned_here).reverse().then(
+                    a.route_label
+                        .to_lowercase()
+                        .cmp(&b.route_label.to_lowercase()),
+                ),
             }
             .then(a.name.cmp(&b.name));
             if self.server_descending {
@@ -1689,7 +1724,8 @@ fn table_cell_label(
     if tooltip != text && ui.rect_contains_pointer(rect) {
         ui.interact(
             rect,
-            ui.scope_id().with(("cell-tip", rect.min.x.to_bits(), rect.min.y.to_bits())),
+            ui.scope_id()
+                .with(("cell-tip", rect.min.x.to_bits(), rect.min.y.to_bits())),
             Sense::hover(),
         )
         .on_hover_text(tooltip);

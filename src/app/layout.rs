@@ -547,8 +547,7 @@ impl App {
         }
         let body = rect.with_min_y(header.bottom());
         let modal_blocked = self.modal_or_popup_blocking(ui.ctx());
-        let input =
-            !modal_blocked && ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
+        let input = !modal_blocked && ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
         if input && let Some(tab) = self.bottom_shell.as_ref().map(|term| term.tab) {
             self.wheel_zoom(ui, body, tab);
         }

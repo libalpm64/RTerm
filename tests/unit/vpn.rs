@@ -59,7 +59,8 @@ MIIB
 -----END CERTIFICATE-----
 </ca>
 "#;
-    let profile = parse_openvpn_conf("Corp", sample, Some("alice".into()), Some("pw".into())).unwrap();
+    let profile =
+        parse_openvpn_conf("Corp", sample, Some("alice".into()), Some("pw".into())).unwrap();
     assert_eq!(profile.kind_label(), "OpenVPN");
     assert_eq!(profile.summary(), "OpenVPN corp.vpn.example:443 (TCP)");
 

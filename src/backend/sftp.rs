@@ -187,45 +187,43 @@ impl SessionService {
             }
         };
         let result = match action {
-            RemoteAction::List(path) => {
-                match list_directory(&sftp, &path).await {
-                    Ok((path, files)) => {
-                        let mut entries = Vec::new();
-                        let mut limit_err = None;
-                        for file in files {
-                            if entries.len() == MAX_DIRECTORY_ENTRIES {
-                                limit_err = Some(format!(
-                                    "Remote directory exceeds {MAX_DIRECTORY_ENTRIES} entries"
-                                ));
-                                break;
-                            }
-                            let name = file.file_name();
-                            if name.len() > MAX_ENTRY_NAME_BYTES {
-                                limit_err = Some("Remote filename exceeds 4096 bytes".into());
-                                break;
-                            }
-                            let metadata = file.metadata();
-                            entries.push(Entry {
-                                name,
-                                directory: file.file_type().is_dir(),
-                                size: metadata.len(),
-                                permissions: metadata.permissions.map(|mode| mode & 0o777),
-                                modified: metadata
-                                    .mtime
-                                    .and_then(|seconds| {
-                                        chrono::DateTime::from_timestamp(i64::from(seconds), 0)
-                                    })
-                                    .map(|time| time.with_timezone(&chrono::Local)),
-                            });
+            RemoteAction::List(path) => match list_directory(&sftp, &path).await {
+                Ok((path, files)) => {
+                    let mut entries = Vec::new();
+                    let mut limit_err = None;
+                    for file in files {
+                        if entries.len() == MAX_DIRECTORY_ENTRIES {
+                            limit_err = Some(format!(
+                                "Remote directory exceeds {MAX_DIRECTORY_ENTRIES} entries"
+                            ));
+                            break;
                         }
-                        match limit_err {
-                            Some(err) => Err(err),
-                            None => Ok(Reply::Files { path, entries }),
+                        let name = file.file_name();
+                        if name.len() > MAX_ENTRY_NAME_BYTES {
+                            limit_err = Some("Remote filename exceeds 4096 bytes".into());
+                            break;
                         }
+                        let metadata = file.metadata();
+                        entries.push(Entry {
+                            name,
+                            directory: file.file_type().is_dir(),
+                            size: metadata.len(),
+                            permissions: metadata.permissions.map(|mode| mode & 0o777),
+                            modified: metadata
+                                .mtime
+                                .and_then(|seconds| {
+                                    chrono::DateTime::from_timestamp(i64::from(seconds), 0)
+                                })
+                                .map(|time| time.with_timezone(&chrono::Local)),
+                        });
                     }
-                    Err(err) => Err(err),
+                    match limit_err {
+                        Some(err) => Err(err),
+                        None => Ok(Reply::Files { path, entries }),
+                    }
                 }
-            }
+                Err(err) => Err(err),
+            },
             RemoteAction::CreateFolder { directory, name } => {
                 if !directory.starts_with('/') {
                     Err("Choose an absolute SFTP directory".into())

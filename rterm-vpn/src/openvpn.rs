@@ -12,7 +12,10 @@ use ring::{
 };
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer, ServerName},
+    pki_types::{
+        CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+        ServerName,
+    },
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -37,8 +40,7 @@ const P_DATA_V2: u8 = 9;
 
 /// OpenVPN standard 16-byte keepalive ping payload.
 const OPENVPN_PING: [u8; 16] = [
-    0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb, 0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7,
-    0x48,
+    0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb, 0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,7 +384,11 @@ impl ControlProtection {
                 pid_time[..4].copy_from_slice(&pid.to_be_bytes());
                 pid_time[4..8].copy_from_slice(&session_time.to_be_bytes());
 
-                let tag = compute_hmac(*digest, tx_hmac, &[&pid_time, &[opcode_keyid], session_id, body]);
+                let tag = compute_hmac(
+                    *digest,
+                    tx_hmac,
+                    &[&pid_time, &[opcode_keyid], session_id, body],
+                );
                 let mut pkt = Vec::with_capacity(9 + tag.len() + 8 + body.len());
                 pkt.push(opcode_keyid);
                 pkt.extend_from_slice(session_id);
@@ -455,9 +461,7 @@ impl ControlProtection {
                 Ok((opcode_keyid, sid, body.to_vec()))
             }
             Self::TlsCrypt {
-                rx_cipher,
-                rx_hmac,
-                ..
+                rx_cipher, rx_hmac, ..
             } => {
                 if rest.len() < 8 + 32 {
                     return Err("tls-crypt packet too short".into());
@@ -742,8 +746,9 @@ fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
 
 fn build_rustls_client(cfg: &ParsedOvpn) -> Result<ClientConnection, String> {
     let mut roots = RootCertStore::empty();
-    let ca_blocks = crypto_util::decode_pem_blocks(&cfg.ca_pem, &["CERTIFICATE", "X509 CERTIFICATE"])
-        .map_err(|e| format!("Failed to parse OpenVPN <ca> PEM: {e}"))?;
+    let ca_blocks =
+        crypto_util::decode_pem_blocks(&cfg.ca_pem, &["CERTIFICATE", "X509 CERTIFICATE"])
+            .map_err(|e| format!("Failed to parse OpenVPN <ca> PEM: {e}"))?;
     if ca_blocks.is_empty() {
         return Err("No valid X.509 certificates found in OpenVPN <ca>".into());
     }
@@ -879,7 +884,8 @@ impl ReliableControl {
             return Err("Invalid ACK array in OpenVPN control packet".into());
         }
         for _ in 0..ack_len {
-            let ack_id = u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
+            let ack_id =
+                u32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
             self.unacked.remove(&ack_id);
             pos += 4;
         }
@@ -974,7 +980,10 @@ fn parse_push_reply(reply: &str) -> PushReply {
                         .parse::<Ipv4Addr>()
                         .map(|second| {
                             let bits = u32::from(second);
-                            if bits != 0 && (!bits).wrapping_add(1).is_power_of_two() && bits >= 0x8000_0000 {
+                            if bits != 0
+                                && (!bits).wrapping_add(1).is_power_of_two()
+                                && bits >= 0x8000_0000
+                            {
                                 netmask_to_prefix(second)
                             } else {
                                 32
@@ -1028,7 +1037,11 @@ pub async fn start_openvpn(cfg: OpenVpnConfig) -> Result<StartedTunnel, String> 
     emit_status(&StatusEvent::Connecting {
         detail: format!(
             "Connecting to OpenVPN server {target} ({})",
-            if ovpn.proto == Proto::Tcp { "TCP" } else { "UDP" }
+            if ovpn.proto == Proto::Tcp {
+                "TCP"
+            } else {
+                "UDP"
+            }
         ),
     });
 
@@ -1040,7 +1053,11 @@ pub async fn start_openvpn(cfg: OpenVpnConfig) -> Result<StartedTunnel, String> 
 
     let mut transport = match ovpn.proto {
         Proto::Udp => {
-            let bind = if remote_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            let bind = if remote_addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
             let sock = UdpSocket::bind(bind)
                 .await
                 .map_err(|e| format!("Failed to bind UDP socket: {e}"))?;
@@ -1053,10 +1070,13 @@ pub async fn start_openvpn(cfg: OpenVpnConfig) -> Result<StartedTunnel, String> 
             Transport::Udp(sock)
         }
         Proto::Tcp => {
-            let stream = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(remote_addr))
-                .await
-                .map_err(|_| format!("Timed out connecting to OpenVPN TCP server {remote_addr}"))?
-                .map_err(|e| format!("Failed to connect to OpenVPN TCP server: {e}"))?;
+            let stream =
+                tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(remote_addr))
+                    .await
+                    .map_err(|_| {
+                        format!("Timed out connecting to OpenVPN TCP server {remote_addr}")
+                    })?
+                    .map_err(|e| format!("Failed to connect to OpenVPN TCP server: {e}"))?;
             let _ = stream.set_nodelay(true);
             Transport::Tcp(stream)
         }

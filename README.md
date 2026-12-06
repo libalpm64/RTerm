@@ -9,11 +9,12 @@ Rterm is a lightweight terminal emulator built with Rust and egui. I built this 
 * Telnet sessions
 * Serial sessions (experimental)
 * Automatic SSH reconnect and host key verification
+* Built-in WireGuard, OpenVPN, SOCKS5, and HTTP proxy routing with per-session assignment
 * Session list with filtering and search
 * Tab management and resizable side panels
 * SSH key manager with key generation and import
 * SSH agent support
-* Vault encryption for stored sessions and keys (XChaCha20-Poly1305)
+* Vault encryption for stored sessions, SSH keys, and VPN credentials (XChaCha20-Poly1305)
 * Import and export password-protected encrypted vault backups across platforms
 * Automatic lock screen
 * Local and remote directory browsing

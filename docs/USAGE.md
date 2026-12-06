@@ -18,7 +18,7 @@ Folder names and memberships (including empty folders) persist across restarts. 
 
 Open **Settings → Security → Encrypted vault backups** on Windows, Linux or macOS. Apply any pending settings before starting a backup.
 
-- **Export vault:** Unlock the vault, select Export vault and choose a new .rterm-vault filename. The file is an exact encrypted copy of the saved vault; it includes saved sessions and folders, stored SSH keys, stored AI audit history and Secure MCP Tunnel credentials. The original master password is required to open it. Existing destination files are never overwritten.
+- **Export vault:** Unlock the vault, select Export vault and choose a new .rterm-vault filename. The file is an exact encrypted copy of the saved vault; it includes saved sessions and folders, stored SSH keys, stored VPN profiles and credentials, stored AI audit history and Secure MCP Tunnel credentials. The original master password is required to open it. Existing destination files are never overwritten.
 - **Import vault:** Close other RTerm windows and remote tabs, finish pending operations, and select Import vault. Choose a .rterm-vault or compatible version-2 vault.dat file and enter its original master password. Import replaces, rather than merges, the saved vault. If a vault already exists, unlock it first. RTerm authenticates the chosen backup, saves the previous encrypted vault as vault-before-import-*.rterm-vault in the configuration directory, then replaces the vault and locks the screen. Unlock using the imported vault's master password. The agent is stopped and tunnel auto-connect disabled; re-enable it after reviewing the restored profile.
 
 The 128 MiB backup limit applies to both operations. Backup files are sensitive even though they are encrypted; store them securely and keep the master password separately. App appearance, non-vault settings, command history outside the vault, known hosts, and external SSH key files referenced by path are not included. Review paths and permissions when moving between operating systems. Older automatic backup files remain until you explicitly delete them.
@@ -95,7 +95,11 @@ rustup override set stable-x86_64-pc-windows-gnu
 cargo run --locked
 ```
 
-Release binaries are written to `target/release/rterm` on macOS and Linux or `target/release/rterm.exe` on Windows. `./run.sh` also launches the app on macOS and Linux.
+Release binaries are written to `target/release/rterm` on macOS and Linux or `target/release/rterm.exe` on Windows. `./run.sh` also launches the app on macOS and Linux. To also build the bundled WireGuard and OpenVPN helper from source, run:
+
+```sh
+cargo build --release --locked --manifest-path rterm-vpn/Cargo.toml
+```
 
 ## Languages
 
@@ -124,7 +128,7 @@ cargo about generate --locked --fail -o target/release-notices/THIRD-PARTY-LICEN
 On Windows use `New-Item -ItemType Directory -Force target/release-notices` instead of mkdir.
 
 * Windows: install Inno Setup 6 and Windows SDK SignTool. Set RTERM_WIN_CERT_THUMBPRINT to the installed signing certificate thumbprint and run `powershell -File packaging/windows/package.ps1 -Sign`. Verify the installer and embedded uninstaller signatures.
-* macOS: provision Developer ID Application and Installer identities and a notarytool keychain profile. Set RTERM_SIGN=1 and RTERM_MAC_APP_IDENTITY and RTERM_MAC_INSTALLER_IDENTITY and RTERM_MAC_NOTARY_PROFILE. Run `sh packaging/macos/package.sh target/release 2.0.0 arm64 dist` with the appropriate version and architecture. Verify signing and notarization.
+* macOS: provision Developer ID Application and Installer identities and a notarytool keychain profile. Set RTERM_SIGN=1 and RTERM_MAC_APP_IDENTITY and RTERM_MAC_INSTALLER_IDENTITY and RTERM_MAC_NOTARY_PROFILE. Run `sh packaging/macos/package.sh target/release 2.1.0 arm64 dist` with the appropriate version and architecture. Verify signing and notarization.
 * Linux: use the packaging scripts and run `bash packaging/linux/test_install.sh` as an unprivileged user with gio installed. Run the tunnel tests with bash packaging/test_fetch_tunnel_client.sh (requires jq and zip). Run ShellCheck on the shell scripts.
 
 Verify installs and upgrades and uninstalls plus local terminal and SSH and SFTP and vault and language and agent permission behavior. Legacy version-2 vaults are upgraded to per-vault random derivation salts after a successful unlock; imported legacy backups upgrade on their next unlock. Publish only artifacts built from the intended committed revision with matching SHA-256 checksums.
@@ -136,6 +140,20 @@ Interactive SSH requests a UTF-8 PTY and the character locale LC_CTYPE=C.UTF-8. 
 On first connection, compare the displayed SHA-256 fingerprint with the server's fingerprint from a trusted source. **Trust and Connect** remembers the key for that host and port. RTerm checks the key before sending authentication credentials on each connection, including automatic reconnects. A changed key stops the connection and displays both fingerprints. Use **Trust Replacement and Connect** after verifying a planned rotation.
 
 **SSH Keys → Known Hosts…** opens a resizable, searchable table of trusted hosts. Search by host, port, key type or fingerprint; multiple search words must all match. Click column headings to sort, or click a hostname or checkbox to select a row. Hover over a truncated value to see it in full, and select one host to copy its fingerprint. **Select matching** selects only the current search results. Changing the search or refreshing clears the selection. **Forget selected** asks for confirmation before removing any keys. The removal compares every selected key to the current trust store and writes the batch atomically; if any selected key has changed or disappeared, none are removed. Existing SSH connections remain open, but forgotten keys must be verified on the next connection. The list loads once when opened, refreshes after local trust changes, and renders only visible rows. Use **Refresh** to see changes made by another RTerm instance. The host-key verification policy and existing storage format are unchanged.
+
+## VPN and proxy routing
+
+Open **VPN → Manage VPNs & Proxies…** to add, connect, or assign VPN and proxy profiles. Connected profiles can also be toggled directly from the **VPN** menu.
+
+RTerm supports **WireGuard** (import or paste a `.conf` file), **OpenVPN** (import or paste a `.ovpn` file with optional username and password), **SOCKS5** proxies, and **HTTP** proxies. WireGuard and OpenVPN tunnels run inside RTerm for your terminal sessions only, without administrator privileges and without changing your computer's system-wide network routes. Multiple VPN profiles can stay connected at the same time.
+
+Each SSH, SFTP, or Telnet session supports three routing modes, configurable in the Connect / Edit Session form or in bulk from **Assign Servers** in the VPN Manager:
+
+- **Use Active VPN:** Routes the session through whichever VPN or proxy is currently active, or connects directly if none is active.
+- **Direct (Bypass VPN):** Always connects directly, even when a VPN is active.
+- **Specific VPN:** Pins the session to a chosen profile and starts that VPN automatically when you connect.
+
+When the encrypted vault is enabled, WireGuard private keys, preshared keys, OpenVPN credentials, and proxy passwords are stored in the vault and included in encrypted vault backups. Without a vault, credentials are stripped when saving profiles. RTerm automatically locates the bundled `rterm-vpn` binary next to `rterm` (or in `lib/rterm` on Linux, and in `rterm-vpn/target/{release,debug}/` for source builds).
 
 ## Split terminal view
 
@@ -211,10 +229,11 @@ To isolate the cost of the window and renderer from the application and shell, u
 
 ## Code layout
 
-- `src/app/` holds the desktop layout and session sidebar. `src/dialogs/` holds the connection, settings, and key forms.
+- `src/app/` holds the desktop layout and session sidebar. `src/dialogs/` holds the connection, settings, key, and VPN manager forms.
 - `src/terminal.rs` handles PTY input and output, keyboard input, selection, and terminal rendering.
 - `src/backend.rs` routes typed commands. `src/backend/connection.rs` handles address normalization, authentication, and terminal transports. `src/backend/sftp.rs` manages remote files and transfers.
-- `src/storage.rs` handles settings, saved profiles, keys, and vault compatibility.
+- `src/vpn.rs` and `src/proxy.rs` manage VPN profiles, per-session routing, and SOCKS5/HTTP proxy tunneling. `rterm-vpn/` is the standalone WireGuard and OpenVPN client binary used for in-app VPN tunnels.
+- `src/storage.rs` handles settings, saved profiles, keys, VPN profiles, and vault compatibility.
 - `tests/unit/` contains the unit tests and fixtures, separated from production code.
 - `vendor/eframe/` uses eframe 0.37.0 with separate logic/UI lifecycle hooks and
   native event-loop patches for non-rendering agent service, window activation,

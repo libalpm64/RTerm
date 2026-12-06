@@ -125,7 +125,10 @@ impl VpnProfile {
 
     #[cfg(test)]
     pub(crate) fn uses_sidecar(&self) -> bool {
-        matches!(self.kind, VpnKind::WireGuard { .. } | VpnKind::OpenVpn { .. })
+        matches!(
+            self.kind,
+            VpnKind::WireGuard { .. } | VpnKind::OpenVpn { .. }
+        )
     }
 
     #[cfg(test)]
@@ -185,7 +188,9 @@ impl VpnProfile {
                 ..
             } => {
                 if private_key.trim().is_empty() {
-                    return Err("WireGuard private key is required (unlock vault if stripped)".into());
+                    return Err(
+                        "WireGuard private key is required (unlock vault if stripped)".into(),
+                    );
                 }
                 if peer_public_key.trim().is_empty() {
                     return Err("WireGuard peer public key is required".into());
@@ -199,7 +204,9 @@ impl VpnProfile {
             }
             VpnKind::OpenVpn { raw_config, .. } => {
                 if raw_config.trim().is_empty() {
-                    return Err("OpenVPN .ovpn config is required (unlock vault if stripped)".into());
+                    return Err(
+                        "OpenVPN .ovpn config is required (unlock vault if stripped)".into(),
+                    );
                 }
                 if !raw_config.to_ascii_lowercase().contains("remote ") {
                     return Err("OpenVPN config is missing a 'remote' directive".into());
@@ -320,7 +327,10 @@ pub(crate) fn parse_openvpn_conf(
 
     for raw_line in raw.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('<')
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with('<')
         {
             continue;
         }
@@ -340,9 +350,7 @@ pub(crate) fn parse_openvpn_conf(
                 }
             }
             "port" if parts.len() >= 2 => port_override = Some(parts[1].to_owned()),
-            "proto"
-                if parts.len() >= 2 && parts[1].to_ascii_lowercase().starts_with("tcp") =>
-            {
+            "proto" if parts.len() >= 2 && parts[1].to_ascii_lowercase().starts_with("tcp") => {
                 proto = "TCP";
             }
             _ => {}
@@ -576,11 +584,14 @@ impl RunningVpn {
                         let reader = BufReader::new(stdout);
                         let mut saw_terminal = false;
                         for line in reader.lines().map_while(Result::ok) {
-                            let Ok(event) = serde_json::from_str::<SidecarEvent>(line.trim()) else {
+                            let Ok(event) = serde_json::from_str::<SidecarEvent>(line.trim())
+                            else {
                                 continue;
                             };
                             let next_status = match event {
-                                SidecarEvent::Connecting { detail } => VpnStatus::Connecting(detail),
+                                SidecarEvent::Connecting { detail } => {
+                                    VpnStatus::Connecting(detail)
+                                }
                                 SidecarEvent::Ready {
                                     listen,
                                     tunnel_ip,
@@ -600,7 +611,8 @@ impl RunningVpn {
                                     _ => {
                                         saw_terminal = true;
                                         VpnStatus::Failed(
-                                            "rterm-vpn reported a non-loopback proxy address".into(),
+                                            "rterm-vpn reported a non-loopback proxy address"
+                                                .into(),
                                         )
                                     }
                                 },
@@ -620,7 +632,8 @@ impl RunningVpn {
                             let (lock, cvar) = &*monitor_state;
                             let mut guard = lock.lock().unwrap();
                             if !matches!(*guard, VpnStatus::Failed(_)) {
-                                *guard = VpnStatus::Failed("VPN service stopped unexpectedly".into());
+                                *guard =
+                                    VpnStatus::Failed("VPN service stopped unexpectedly".into());
                                 cvar.notify_all();
                                 ctx.request_repaint();
                             }
@@ -843,8 +856,20 @@ pub(crate) fn resolve_helper(
     let mut dev_candidates = Vec::new();
     if let Some(dir) = directory {
         for ancestor in dir.ancestors().take(4) {
-            dev_candidates.push(ancestor.join("rterm-vpn").join("target").join("release").join(name));
-            dev_candidates.push(ancestor.join("rterm-vpn").join("target").join("debug").join(name));
+            dev_candidates.push(
+                ancestor
+                    .join("rterm-vpn")
+                    .join("target")
+                    .join("release")
+                    .join(name),
+            );
+            dev_candidates.push(
+                ancestor
+                    .join("rterm-vpn")
+                    .join("target")
+                    .join("debug")
+                    .join(name),
+            );
         }
     }
 

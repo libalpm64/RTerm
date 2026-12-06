@@ -68,9 +68,19 @@ pub async fn start_wireguard(cfg: WireGuardConfig) -> Result<StartedTunnel, Stri
 
     let endpoint_addr: SocketAddr = tokio::net::lookup_host(cfg.endpoint.trim())
         .await
-        .map_err(|e| format!("Failed to resolve WireGuard endpoint '{}': {e}", cfg.endpoint))?
+        .map_err(|e| {
+            format!(
+                "Failed to resolve WireGuard endpoint '{}': {e}",
+                cfg.endpoint
+            )
+        })?
         .next()
-        .ok_or_else(|| format!("WireGuard endpoint '{}' resolved to no addresses", cfg.endpoint))?;
+        .ok_or_else(|| {
+            format!(
+                "WireGuard endpoint '{}' resolved to no addresses",
+                cfg.endpoint
+            )
+        })?;
 
     let bind_addr = if endpoint_addr.is_ipv6() {
         "[::]:0"
@@ -269,7 +279,6 @@ pub async fn start_wireguard(cfg: WireGuardConfig) -> Result<StartedTunnel, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::VecDeque, net::Ipv4Addr, sync::Arc};
     use smoltcp::{
         iface::{Config as IfaceConfig, Interface, SocketSet},
         phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -277,6 +286,7 @@ mod tests {
         time::Instant as SmolInstant,
         wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address},
     };
+    use std::{collections::VecDeque, net::Ipv4Addr, sync::Arc};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zeroize::Zeroizing;
 
@@ -380,7 +390,10 @@ mod tests {
             let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut dev, now());
             iface.update_ip_addrs(|addrs| {
                 addrs
-                    .push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 99, 0, 1)), 24))
+                    .push(IpCidr::new(
+                        IpAddress::Ipv4(Ipv4Address::new(10, 99, 0, 1)),
+                        24,
+                    ))
                     .unwrap();
             });
             let mut sockets = SocketSet::new(Vec::new());
@@ -527,7 +540,10 @@ mod tests {
             let now = || SmolInstant::from_micros(epoch.elapsed().as_micros() as i64);
             let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut dev, now());
             iface.update_ip_addrs(|a| {
-                let _ = a.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 99, 0, 1)), 24));
+                let _ = a.push(IpCidr::new(
+                    IpAddress::Ipv4(Ipv4Address::new(10, 99, 0, 1)),
+                    24,
+                ));
             });
             let mut sockets = SocketSet::new(Vec::new());
             let mut handles = Vec::with_capacity(STREAMS);
@@ -576,7 +592,10 @@ mod tests {
                 for &h in &handles {
                     let s = sockets.get_mut::<tcp::Socket>(h);
                     while s.can_recv() && s.can_send() {
-                        let avail = s.recv_queue().min(s.send_capacity() - s.send_queue()).min(echo_buf.len());
+                        let avail = s
+                            .recv_queue()
+                            .min(s.send_capacity() - s.send_queue())
+                            .min(echo_buf.len());
                         if avail == 0 {
                             break;
                         }
