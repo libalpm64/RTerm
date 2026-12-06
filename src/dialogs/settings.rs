@@ -66,6 +66,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("ai_command_timeout", "60"),
     ("ai_audit_vault", "0"),
     ("ai_tunnel_autoconnect", "0"),
+    ("vpn_helper_path", ""),
 ];
 
 #[cfg(target_os = "macos")]
@@ -85,7 +86,8 @@ impl Settings {
         self.page = 3;
     }
     pub(crate) fn load() -> Self {
-        Self::from_store(storage::load_setting)
+        let map = storage::load_all_settings();
+        Self::from_store(|key| map.get(key).cloned())
     }
 
     fn from_store(lookup: impl Fn(&str) -> Option<String>) -> Self {
@@ -772,6 +774,8 @@ impl App {
             self.save_tunnel_profile(profile)?;
         } else if self.settings.on("vault_enabled") {
             storage::save_profiles(&self.profiles, &self.session_folders)?;
+            storage::save_public_vpn_profiles(&self.vpn_profiles)?;
+            self.vault_keys.clear();
             self.stop_agent();
             self.forget_unlocked_vault();
         }

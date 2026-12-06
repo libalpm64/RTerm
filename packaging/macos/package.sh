@@ -23,6 +23,16 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$root/usr/local/bin"
 install -m 755 "$bin_dir/rterm" "$app/Contents/MacOS/rterm"
 install -m 755 "$bin_dir/rterm-agent" "$app/Contents/MacOS/rterm-agent"
 install -m 755 "$stage/tunnel/tunnel-client" "$app/Contents/MacOS/tunnel-client"
+vpn_bin=""
+if [ -x "$bin_dir/rterm-vpn" ]; then
+    vpn_bin="$bin_dir/rterm-vpn"
+elif [ -x "$here/../../rterm-vpn/target/release/rterm-vpn" ]; then
+    vpn_bin="$here/../../rterm-vpn/target/release/rterm-vpn"
+fi
+if [ -n "$vpn_bin" ]; then
+    lipo "$vpn_bin" -verify_arch "$cpu"
+    install -m 755 "$vpn_bin" "$app/Contents/MacOS/rterm-vpn"
+fi
 cp "$here/Info.plist" "$app/Contents/Info.plist"
 install -m 644 "$here/../../assets/rterm.icns" "$app/Contents/Resources/rterm.icns"
 install_notices "$app/Contents/Resources/licenses"
@@ -38,6 +48,9 @@ if [ "${RTERM_SIGN:-0}" = 1 ]; then
     : "${RTERM_MAC_NOTARY_PROFILE:?notarytool keychain profile required}"
     codesign --force --options runtime --timestamp --sign "$RTERM_MAC_APP_IDENTITY" "$app/Contents/MacOS/rterm-agent"
     codesign --force --options runtime --timestamp --sign "$RTERM_MAC_APP_IDENTITY" "$app/Contents/MacOS/tunnel-client"
+    if [ -x "$app/Contents/MacOS/rterm-vpn" ]; then
+        codesign --force --options runtime --timestamp --sign "$RTERM_MAC_APP_IDENTITY" "$app/Contents/MacOS/rterm-vpn"
+    fi
     codesign --force --options runtime --timestamp --sign "$RTERM_MAC_APP_IDENTITY" "$app"
 else
     if [ "${RTERM_SIGN:-0}" != 0 ]; then
@@ -46,6 +59,9 @@ else
     echo "Creating ad-hoc signed test package (not notarized)." >&2
     codesign --force --sign - "$app/Contents/MacOS/rterm-agent"
     codesign --force --sign - "$app/Contents/MacOS/tunnel-client"
+    if [ -x "$app/Contents/MacOS/rterm-vpn" ]; then
+        codesign --force --sign - "$app/Contents/MacOS/rterm-vpn"
+    fi
     codesign --force --sign - "$app"
 fi
 codesign --verify --deep --strict "$app"

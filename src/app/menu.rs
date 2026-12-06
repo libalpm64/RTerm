@@ -14,7 +14,7 @@ impl App {
         theme::band(ui, rect, t.bg, Some(t.border));
         let mut x = rect.left();
         let mut action = None;
-        for name in ["File", "Edit", "View", "Session", "SSH Keys", "Help", "AI"] {
+        for name in ["File", "Edit", "View", "Session", "SSH Keys", "VPN", "Help", "AI"] {
             let title = crate::i18n::tr(ui, name);
             let font = t.chrome_font(12.0);
             let width = theme::text_width(ui, title, font.clone()) + 14.0;
@@ -28,6 +28,10 @@ impl App {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
             let popup = styled_menu(egui::Popup::menu(&response), t).show(|ui| {
                 let mut items = menu_entries(name, self.agent.active()).to_vec();
+                if name == "VPN" && self.vpn.is_any_running() {
+                    items.push(MenuEntry::Divider);
+                    items.push(MenuEntry::Item("Disconnect All VPNs", Action::VpnStopAll));
+                }
                 if name == "AI" && self.agent.active() && self.tunnel_profile.is_some() {
                     let label = if self.openai_tunnel.is_some() {
                         "Stop OpenAI Tunnel"
@@ -83,6 +87,14 @@ impl App {
                 font,
                 if highlighted {
                     Color32::WHITE
+                } else if name == "VPN"
+                    && let Some(status) = self.vpn.summary_status()
+                {
+                    match status {
+                        crate::vpn::VpnStatus::Ready { .. } => t.green,
+                        crate::vpn::VpnStatus::Connecting(_) => t.yellow,
+                        crate::vpn::VpnStatus::Failed(_) => t.red,
+                    }
                 } else if name == "AI" && self.agent.active() {
                     if self.settings.get("ai_access") == "unrestricted" {
                         t.yellow
@@ -153,6 +165,11 @@ fn menu_entries(name: &str, agent_active: bool) -> &'static [MenuEntry] {
             Divider,
             Item("Generate SSH Key…", Action::GenerateKey),
             Item("Import SSH Key…", Action::ImportKey),
+        ],
+        "VPN" => &[
+            Item("Manage VPNs & Proxies…", Action::VpnManager),
+            Divider,
+            Item("Add VPN / Proxy…", Action::VpnAdd),
         ],
         "AI" if agent_active => &[
             Item("Stop Agent", Action::AiRevoke),

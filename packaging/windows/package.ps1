@@ -49,6 +49,14 @@ try {
             Copy-Item -LiteralPath $file -Destination $stage
             if ($Sign) { Sign-File (Join-Path $stage ([IO.Path]::GetFileName($file))) }
         }
+        $vpnHelper = @(
+            (Join-Path $BinDir 'rterm-vpn.exe'),
+            (Join-Path (Get-Location) 'rterm-vpn/target/release/rterm-vpn.exe')
+        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($vpnHelper) {
+            Copy-Item -LiteralPath $vpnHelper -Destination (Join-Path $stage 'rterm-vpn.exe')
+            if ($Sign) { Sign-File (Join-Path $stage 'rterm-vpn.exe') }
+        }
         # Keep upstream binary bytes intact after checksum verification.
         $tunnelArgs = @('packaging/fetch_tunnel_client.sh', 'windows-amd64', (Join-Path $stage 'tunnel'))
         if ($env:RTERM_TUNNEL_ARCHIVE) { $tunnelArgs += $env:RTERM_TUNNEL_ARCHIVE }

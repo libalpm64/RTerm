@@ -631,3 +631,21 @@ fn update_version_and_actions_have_clear_horizontal_spacing() {
         );
     }
 }
+
+#[test]
+fn streaming_sha256_matches_reference_across_block_boundaries() {
+    for len in [0usize, 1, 55, 56, 57, 63, 64, 65, 127, 128, 129, 70_000] {
+        let data: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+        let expected: String = ssh_key::HashAlg::Sha256
+            .digest(&data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut streamed = StreamingSha256::new();
+        for chunk in data.chunks(17) {
+            streamed.update(chunk);
+        }
+        assert_eq!(streamed.finalize_hex(), expected, "mismatch at len {len}");
+        assert_eq!(sha256(&data), expected, "mismatch in sha256() at len {len}");
+    }
+}

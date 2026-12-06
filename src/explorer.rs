@@ -1928,6 +1928,11 @@ impl App {
     fn bulk_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let t = self.theme;
         let remote = self.explorer.remote_active;
+        let show_hidden = self.settings.on("sftp_show_hidden");
+        let remote_ready = !remote
+            || (!self.explorer.loading
+                && self.explorer.remote.path.starts_with('/')
+                && self.explorer.remote_id.is_some());
         let (entries, selected) = if remote {
             (
                 &self.explorer.remote.entries,
@@ -1936,14 +1941,19 @@ impl App {
         } else {
             (&self.explorer.local.entries, &self.explorer.local.selected)
         };
-        let targets = entries
-            .iter()
-            .filter(|item| {
-                !remote || self.settings.on("sftp_show_hidden") || !item.name.starts_with('.')
-            })
-            .filter(|item| selected.contains(&item.name))
-            .filter_map(|item| self.target(item.clone()))
-            .collect::<Vec<_>>();
+        // Count eligible selected items without cloning Entries/Paths every frame.
+        let selected_count = if !remote_ready || selected.is_empty() {
+            0
+        } else {
+            entries
+                .iter()
+                .filter(|item| {
+                    (!remote || show_hidden || !item.name.starts_with('.'))
+                        && selected.contains(&item.name)
+                        && safe_name(&item.name).is_ok()
+                })
+                .count()
+        };
         theme::band(ui, rect, t.panel, Some(t.border));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -1954,7 +1964,7 @@ impl App {
         let count = crate::i18n::format(
             &child,
             "Files selected: {count}",
-            &[("count", &targets.len().to_string())],
+            &[("count", &selected_count.to_string())],
         );
         child
             .add(egui::Label::new(egui::RichText::new(&count).small()).truncate())
@@ -1962,7 +1972,7 @@ impl App {
         let action = child
             .horizontal_wrapped(|ui| {
                 let mut action = None;
-                ui.add_enabled_ui(!targets.is_empty(), |ui| {
+                ui.add_enabled_ui(selected_count > 0, |ui| {
                     if remote && ui.small_button(crate::i18n::tr(ui, "Download")).clicked() {
                         action = Some(SelectionAction::Download);
                     }
@@ -1976,11 +1986,26 @@ impl App {
                 action
             })
             .inner;
-        match action {
-            Some(SelectionAction::Download) => self.open_download_dialog(targets),
-            Some(SelectionAction::Move) => self.file_dialog(FileAction::Move, targets),
-            Some(SelectionAction::Delete) => self.file_dialog(FileAction::Delete, targets),
-            None => {}
+        if let Some(action) = action {
+            let (entries, selected) = if remote {
+                (
+                    &self.explorer.remote.entries,
+                    &self.explorer.remote.selected,
+                )
+            } else {
+                (&self.explorer.local.entries, &self.explorer.local.selected)
+            };
+            let targets = entries
+                .iter()
+                .filter(|item| !remote || show_hidden || !item.name.starts_with('.'))
+                .filter(|item| selected.contains(&item.name))
+                .filter_map(|item| self.target(item.clone()))
+                .collect::<Vec<_>>();
+            match action {
+                SelectionAction::Download => self.open_download_dialog(targets),
+                SelectionAction::Move => self.file_dialog(FileAction::Move, targets),
+                SelectionAction::Delete => self.file_dialog(FileAction::Delete, targets),
+            }
         }
     }
 

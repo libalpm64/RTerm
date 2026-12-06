@@ -24,12 +24,14 @@ mod host_keys;
 mod i18n;
 mod mcp;
 mod models;
+mod proxy;
 mod session_import;
 mod storage;
 mod terminal;
 mod theme;
 mod tunnel;
 mod updater;
+mod vpn;
 
 fn main() -> eframe::Result {
     #[cfg(target_os = "linux")]

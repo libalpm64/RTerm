@@ -231,7 +231,7 @@ fn resolve_client(
         })
 }
 
-fn client_executable(path: &Path) -> bool {
+pub(crate) fn client_executable(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }

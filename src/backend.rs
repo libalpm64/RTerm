@@ -104,8 +104,12 @@ pub(crate) enum Command {
     Ssh {
         config: SshConfig,
         trusted: Option<crate::host_keys::Key>,
+        vpn: Option<Arc<crate::vpn::RunningVpn>>,
     },
-    Telnet(TelnetConfig),
+    Telnet {
+        config: TelnetConfig,
+        vpn: Option<Arc<crate::vpn::RunningVpn>>,
+    },
     Serial(SerialConfig),
     Shell {
         id: u32,
@@ -296,6 +300,10 @@ impl Backend {
         }
     }
 
+    pub(crate) fn context(&self) -> &egui::Context {
+        &self.events.context
+    }
+
     pub(crate) fn schedule_input_retry(&self) {
         self.events
             .context
@@ -342,6 +350,11 @@ enum SshSetup {
         mpsc::Sender<BackendResult>,
         Result<connection::Pipe, String>,
     ),
+    Telnet(
+        u32,
+        mpsc::Sender<BackendResult>,
+        Result<connection::Pipe, String>,
+    ),
 }
 
 impl Worker {
@@ -372,9 +385,14 @@ impl Worker {
                     continue;
                 }
             };
-            if let Command::Ssh { config, trusted } = command {
+            if let Command::Ssh {
+                config,
+                trusted,
+                vpn,
+            } = command
+            {
                 setup.spawn(async move {
-                    SshSetup::Connection(reply, connection::connect_ssh(config, trusted).await)
+                    SshSetup::Connection(reply, connection::connect_ssh(config, trusted, vpn).await)
                 });
                 continue;
             }
@@ -506,6 +524,18 @@ impl Worker {
                 });
                 continue;
             }
+            if let Command::Telnet { config, vpn } = command {
+                let id = next_session_id();
+                let events = self.events.clone();
+                setup.spawn(async move {
+                    SshSetup::Telnet(
+                        id,
+                        reply,
+                        connection::open_telnet(config, vpn, id, events).await,
+                    )
+                });
+                continue;
+            }
             if let Command::Sftp { id, action } = command {
                 if let Some(session) = self.connections.get(&id).cloned() {
                     self.sftp.dispatch(id, session, action, reply, &self.events);
@@ -546,19 +576,22 @@ impl Worker {
                 });
                 let _ = reply.send(result);
             }
+            SshSetup::Telnet(id, reply, result) => {
+                let result = result.map(|(transport, writer)| {
+                    self.store_transport(id, transport, writer);
+                    Reply::Connected(id)
+                });
+                if let Err(mpsc::SendError(Ok(Reply::Connected(id)))) = reply.send(result) {
+                    self.writers.lock().unwrap().remove(&id);
+                    self.transports.remove(&id);
+                }
+            }
         }
         self.events.context.request_repaint();
     }
 
     async fn handle(&mut self, command: Command) -> BackendResult {
         match command {
-            Command::Telnet(config) => {
-                let id = next_session_id();
-                let (transport, writer) =
-                    connection::open_telnet(config, id, self.events.clone()).await?;
-                self.store_transport(id, transport, writer);
-                Ok(Reply::Connected(id))
-            }
             Command::Serial(config) => {
                 let id = next_session_id();
                 let (transport, writer) = connection::open_serial(config, id, self.events.clone())?;
@@ -570,18 +603,22 @@ impl Worker {
                 self.transports.remove(&id);
                 self.sftp.close(id);
                 if let Some(connection) = self.connections.remove(&id) {
-                    let _ = connection
-                        .disconnect(
-                            russh::Disconnect::ByApplication,
-                            "Rterm session closed",
-                            "en",
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            connection.disconnect(
+                                russh::Disconnect::ByApplication,
+                                "Rterm session closed",
+                                "en",
+                            ),
                         )
                         .await;
+                    });
                 }
                 Ok(Reply::Done)
             }
-            Command::Ssh { .. } | Command::Shell { .. } => {
-                Err("SSH setup was not dispatched".into())
+            Command::Ssh { .. } | Command::Shell { .. } | Command::Telnet { .. } => {
+                Err("Session setup was not dispatched".into())
             }
             Command::AgentExec { .. }
             | Command::AgentUpload { .. }

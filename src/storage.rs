@@ -57,6 +57,7 @@ pub(crate) struct Vault {
     pub(crate) keys: Vec<SshKey>,
     pub(crate) agent_audit: VecDeque<AgentAuditEntry>,
     pub(crate) openai_tunnel: Option<crate::tunnel::Profile>,
+    pub(crate) vpn_profiles: Vec<crate::vpn::VpnProfile>,
 }
 
 /// Resolve user home on all supported platforms
@@ -854,6 +855,35 @@ pub(crate) fn save_openai_tunnel(
     Ok(())
 }
 
+pub(crate) fn save_vpn_profiles(
+    key: &VaultKey,
+    profiles: &[crate::vpn::VpnProfile],
+) -> Result<(), String> {
+    update_vault(&get_config_dir().join("vault.dat"), key, false, |vault| {
+        vault.vpn_profiles = profiles.to_vec();
+    })?;
+    Ok(())
+}
+
+pub(crate) fn load_public_vpn_profiles() -> Vec<crate::vpn::VpnProfile> {
+    read_private_config_file(&get_config_dir().join("vpn_profiles.json"), MAX_CONFIG_FILE)
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_public_vpn_profiles(
+    profiles: &[crate::vpn::VpnProfile],
+) -> Result<(), String> {
+    let stripped: Vec<_> = profiles
+        .iter()
+        .map(crate::vpn::VpnProfile::without_credentials)
+        .collect();
+    let bytes = serde_json::to_vec(&stripped).map_err(|error| error.to_string())?;
+    write_atomic(&get_config_dir().join("vpn_profiles.json"), &bytes)
+}
+
 fn update_vault(
     path: &Path,
     key: &VaultKey,
@@ -977,6 +1007,7 @@ fn encode_vault(vault: &Vault, key: &VaultKey) -> Result<Vec<u8>, String> {
         keys: &'a [SshKey],
         agent_audit: &'a VecDeque<AgentAuditEntry>,
         openai_tunnel: &'a Option<crate::tunnel::Profile>,
+        vpn_profiles: &'a [crate::vpn::VpnProfile],
     }
     let container = Container {
         v: 2,
@@ -986,6 +1017,7 @@ fn encode_vault(vault: &Vault, key: &VaultKey) -> Result<Vec<u8>, String> {
         keys: &vault.keys,
         agent_audit: &vault.agent_audit,
         openai_tunnel: &vault.openai_tunnel,
+        vpn_profiles: &vault.vpn_profiles,
     };
     let json = zeroize::Zeroizing::new(serde_json::to_vec(&container).map_err(|e| e.to_string())?);
     // Header + salt + nonce + authentication tag. Never write a vault
@@ -1083,6 +1115,11 @@ fn decode_vault(data: &[u8], key: &VaultKey) -> Result<Vault, String> {
                 .transpose()
                 .map_err(|_| "Invalid OpenAI tunnel profile")?
                 .flatten();
+            let vpn_profiles: Vec<crate::vpn::VpnProfile> = container
+                .as_object_mut()
+                .and_then(|map| map.remove("vpn_profiles"))
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
             let mut session_folders: BTreeSet<String> = container
                 .as_object_mut()
                 .and_then(|map| map.remove("session_folders"))
@@ -1095,6 +1132,7 @@ fn decode_vault(data: &[u8], key: &VaultKey) -> Result<Vault, String> {
                 keys,
                 agent_audit,
                 openai_tunnel,
+                vpn_profiles,
             })
         }
         Err(_) => Err("wrong password".to_string()),
@@ -1308,6 +1346,19 @@ pub(crate) fn delete_vault() -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+pub(crate) fn load_all_settings() -> std::collections::HashMap<String, String> {
+    let path = get_settings_path();
+    let Some(bytes) = read_private_config_file(&path, MAX_CONFIG_FILE).ok().flatten() else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) else {
+        return std::collections::HashMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned())))
+        .collect()
 }
 
 pub(crate) fn load_setting(key: &str) -> Option<String> {

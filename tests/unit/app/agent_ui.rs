@@ -533,6 +533,7 @@ fn local_agent_approval_expiry_and_ssh_output() {
                 key_passphrase: None,
                 use_agent: false,
                 keepalive: 0,
+                route: Default::default(),
             },
         },
     });
@@ -1666,6 +1667,7 @@ fn agent_discovery_and_approval_work_without_any_painted_frame() {
                 key_passphrase: None,
                 use_agent: false,
                 keepalive: 0,
+                route: Default::default(),
             },
         },
     });
@@ -2102,6 +2104,7 @@ fn sftp_only_authenticates_without_shell_and_transfers_files() {
         key_passphrase: None,
         use_agent: false,
         keepalive: 0,
+        route: Default::default(),
     };
     let profile = Profile {
         folder: None,
@@ -2496,6 +2499,7 @@ fn agent_library_discovery_management_and_approval() {
         key_passphrase: Some("fixture-passphrase-private".into()),
         use_agent: false,
         keepalive: 0,
+        route: Default::default(),
     });
     ssh.folder = Some("Production".into());
     app.profiles.push(ssh);
@@ -2512,6 +2516,7 @@ fn agent_library_discovery_management_and_approval() {
         connection: Connection::Telnet(crate::models::TelnetConfig {
             host: "fixture.invalid".into(),
             port: 23,
+            route: Default::default(),
         }),
     });
     app.start_agent(&context);

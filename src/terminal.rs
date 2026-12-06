@@ -393,7 +393,8 @@ impl Terminal {
         }
         let size = terminal_viewport(ui, rect, options, false, false).size;
         if size != self.size {
-            self.reset_empty_grid(size, options);
+            self.size = size;
+            self.grid.resize(Size(self.size));
         }
     }
 
@@ -1077,7 +1078,11 @@ impl Terminal {
                         {
                             self.input_line.clear();
                             caret = None;
-                        } else if modifiers.alt || modifiers.shift {
+                        } else if (modifiers.alt || modifiers.shift)
+                            && key_bytes(key, modifiers, *self.grid.mode(), self.kind).is_some()
+                        {
+                            // Clear FreeType caret only on modified control/navigation keys,
+                            // not plain shifted letters/symbols that arrive via Event::Text.
                             caret = None;
                         }
                         if let Some(bytes) = key_bytes(key, modifiers, *self.grid.mode(), self.kind)
@@ -1275,7 +1280,7 @@ impl Terminal {
             // The terminal already has line-based scrolling. Egui's generic
             // easing spreads a wheel notch across several frames and makes SSH
             // scrollback feel delayed even though the history is entirely local.
-            self.scroll_remainder += crate::theme::raw_scroll_delta(ui.ctx()).y / cell.y;
+            self.scroll_remainder += crate::theme::raw_terminal_scroll_y(ui.ctx()) / cell.y;
             let lines = self.scroll_remainder.trunc() as i32;
             if lines != 0 {
                 let mode = *self.grid.mode();
@@ -1309,7 +1314,11 @@ impl Terminal {
             let column = (delta.x / cell.x)
                 .floor()
                 .clamp(0.0, size.cols.saturating_sub(1) as f32) as usize;
-            let side = if (delta.x / cell.x).fract() < 0.5 {
+            let side = if delta.x < 0.0 {
+                Side::Left
+            } else if delta.x >= size.cols as f32 * cell.x {
+                Side::Right
+            } else if (delta.x / cell.x).fract() < 0.5 {
                 Side::Left
             } else {
                 Side::Right
@@ -1441,7 +1450,14 @@ impl Terminal {
                 line_bg,
             );
         }
-        let blink = self.grid.cursor_style().blinking && focused && !self.closed;
+        let window_focused = ui.input(|input| input.focused);
+        let cursor_visible =
+            content.display_offset == 0 && content.cursor.shape != CursorShape::Hidden;
+        let blink = self.grid.cursor_style().blinking
+            && focused
+            && window_focused
+            && cursor_visible
+            && !self.closed;
         let now = (ui.input(|input| input.time) - self.cursor_activity).max(0.0);
         if blink {
             ui.ctx()

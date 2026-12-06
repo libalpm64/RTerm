@@ -540,6 +540,29 @@ pub(crate) fn icon(ui: &egui::Ui, rect: Rect, glyph: Icon, color: Color32) {
 #[path = "../tests/unit/theme.rs"]
 mod tests;
 
+/// Unsmoothed vertical scroll distance for terminal scrollback. Unlike
+/// `raw_scroll_delta`, this does not remap Shift+Wheel to horizontal scroll so
+/// Shift+Wheel remains a working local scrollback escape hatch in TUI apps.
+pub(crate) fn raw_terminal_scroll_y(context: &egui::Context) -> f32 {
+    let options = context.options(|options| options.input_options);
+    context.input(|input| {
+        input
+            .events
+            .iter()
+            .filter_map(|event| {
+                let egui::Event::MouseWheel { unit, delta, .. } = event else {
+                    return None;
+                };
+                Some(match unit {
+                    egui::MouseWheelUnit::Point => delta.y,
+                    egui::MouseWheelUnit::Line => delta.y * options.line_scroll_speed,
+                    egui::MouseWheelUnit::Page => delta.y * input.viewport_rect().height(),
+                })
+            })
+            .sum()
+    })
+}
+
 /// Unsmoothed scroll distance from unconsumed wheel events. Terminal input
 /// uses its own line-based accumulation, not egui's kinetic scroll smoothing.
 pub(crate) fn raw_scroll_delta(context: &egui::Context) -> egui::Vec2 {

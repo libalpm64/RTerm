@@ -115,8 +115,10 @@ async fn ssh_unicode_typing_ime_and_paste_round_trip() {
         key_passphrase: None,
         use_agent: false,
         keepalive: 0,
+        route: Default::default(),
     };
-    let SshConnection::Connected(session) = connect_ssh(config, Some(trusted)).await.unwrap()
+    let SshConnection::Connected(session) =
+        connect_ssh(config, Some(trusted), None).await.unwrap()
     else {
         panic!("fixture host must be trusted");
     };
@@ -237,4 +239,201 @@ fn telnet_negotiation_can_split_across_reads() {
     let (data, reply) = parser.decode(&[1, b'b', IAC, IAC]);
     assert_eq!(&data[..], &[b'b', IAC]);
     assert_eq!(reply, [IAC, 254, 1]);
+}
+
+#[tokio::test]
+async fn ssh_connects_through_authenticated_socks5_vpn_manager() {
+    use crate::{
+        models::ConnectionRoute,
+        vpn::{VpnKind, VpnManager, VpnProfile},
+    };
+    use eframe::egui;
+    use russh::server;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct AcceptAuth;
+    impl server::Handler for AcceptAuth {
+        type Error = russh::Error;
+        async fn auth_password(&mut self, user: &str, pass: &str) -> Result<server::Auth, Self::Error> {
+            if user == "fixture" && pass == "fixture" {
+                Ok(server::Auth::Accept)
+            } else {
+                Ok(server::Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                })
+            }
+        }
+    }
+
+    // 1. Start local SSH server
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ssh_port = ssh_listener.local_addr().unwrap().port();
+    let key = ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+    let trusted = Key {
+        algorithm: key.public_key().algorithm().to_string(),
+        fingerprint: key
+            .public_key()
+            .fingerprint(ssh_key::HashAlg::Sha256)
+            .to_string(),
+    };
+    let server_cfg = Arc::new(server::Config {
+        keys: vec![key],
+        ..Default::default()
+    });
+    let ssh_task = tokio::spawn(async move {
+        let (stream, _) = ssh_listener.accept().await.unwrap();
+        let running = server::run_stream(server_cfg, stream, AcceptAuth)
+            .await
+            .unwrap();
+        let _ = running.await;
+    });
+
+    // 2. Start local authenticated SOCKS5 proxy forwarding to the SSH server
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_task = tokio::spawn(async move {
+        let (mut client, _) = proxy_listener.accept().await.unwrap();
+        let mut head = [0u8; 2];
+        client.read_exact(&mut head).await.unwrap();
+        let mut methods = vec![0u8; head[1] as usize];
+        client.read_exact(&mut methods).await.unwrap();
+        assert!(methods.contains(&0x02));
+        client.write_all(&[0x05, 0x02]).await.unwrap();
+
+        let mut auth = [0u8; 2];
+        client.read_exact(&mut auth).await.unwrap();
+        let mut u = vec![0u8; auth[1] as usize];
+        client.read_exact(&mut u).await.unwrap();
+        let mut plen = [0u8; 1];
+        client.read_exact(&mut plen).await.unwrap();
+        let mut p = vec![0u8; plen[0] as usize];
+        client.read_exact(&mut p).await.unwrap();
+        assert_eq!(u, b"vpn-user");
+        assert_eq!(p, b"vpn-pass");
+        client.write_all(&[0x01, 0x00]).await.unwrap();
+
+        let mut req = [0u8; 4];
+        client.read_exact(&mut req).await.unwrap();
+        assert_eq!(req[3], 0x01); // IPv4
+        let mut ip = [0u8; 4];
+        client.read_exact(&mut ip).await.unwrap();
+        let mut port_b = [0u8; 2];
+        client.read_exact(&mut port_b).await.unwrap();
+        let dst = std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::from(ip),
+            u16::from_be_bytes(port_b),
+        );
+        let mut upstream = tokio::net::TcpStream::connect(dst).await.unwrap();
+        client
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+
+    // 3. Auto-resolve route through VpnManager and connect full SSH session
+    let ctx = egui::Context::default();
+    let vpn_profile = VpnProfile {
+        id: "socks-test".into(),
+        name: "Test SOCKS5".into(),
+        kind: VpnKind::Socks5 {
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            username: Some("vpn-user".into()),
+            password: Some("vpn-pass".into()),
+        },
+    };
+    let mut manager = VpnManager::default();
+    let running = manager
+        .resolve_route(
+            &ConnectionRoute::Profile("socks-test".into()),
+            &[vpn_profile],
+            std::path::Path::new(""),
+            &ctx,
+        )
+        .unwrap()
+        .unwrap();
+
+    let config = SshConfig {
+        host: "127.0.0.1".into(),
+        port: ssh_port,
+        user: "fixture".into(),
+        password: Some("fixture".into()),
+        key_path: None,
+        key_name: None,
+        vault_pass: None,
+        name: None,
+        compression: None,
+        key_passphrase: None,
+        use_agent: false,
+        keepalive: 0,
+        route: ConnectionRoute::Profile("socks-test".into()),
+    };
+    let result = connect_ssh(config, Some(trusted), Some(running)).await.unwrap();
+    assert!(matches!(result, SshConnection::Connected(_)));
+
+    proxy_task.abort();
+    ssh_task.abort();
+}
+
+#[tokio::test]
+#[ignore = "manual live WireGuard test; set RTERM_TEST_WG_CONF, RTERM_TEST_SSH_HOST, RTERM_TEST_SSH_PORT"]
+async fn live_wireguard_rterm_vpn_reaches_firewalled_ssh_hostkey() {
+    use crate::{models::ConnectionRoute, vpn::{VpnManager, parse_wireguard_conf}};
+    use eframe::egui;
+
+    let conf_path = std::env::var("RTERM_TEST_WG_CONF")
+        .expect("set RTERM_TEST_WG_CONF to a WireGuard .conf file path");
+    let target_host = std::env::var("RTERM_TEST_SSH_HOST")
+        .expect("set RTERM_TEST_SSH_HOST to a host reachable through the tunnel");
+    let target_port: u16 = std::env::var("RTERM_TEST_SSH_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(22);
+    let helper_path = std::env::var("RTERM_TEST_VPN_HELPER").unwrap_or_default();
+
+    let raw = std::fs::read_to_string(&conf_path).expect("read test wg conf");
+    let profile = parse_wireguard_conf("Live WG Test", &raw).expect("parse wg conf");
+    let profile_id = profile.id.clone();
+
+    let ctx = egui::Context::default();
+    let mut manager = VpnManager::default();
+    let helper = std::path::Path::new(&helper_path);
+    let running = manager
+        .resolve_route(
+            &ConnectionRoute::Profile(profile_id.clone()),
+            &[profile],
+            helper,
+            &ctx,
+        )
+        .expect("start rterm-vpn via VpnManager")
+        .expect("running vpn");
+
+    let config = SshConfig {
+        host: target_host,
+        port: target_port,
+        user: "root".into(),
+        password: Some("unused-before-hostkey".into()),
+        key_path: None,
+        key_name: None,
+        vault_pass: None,
+        name: None,
+        compression: None,
+        key_passphrase: None,
+        use_agent: false,
+        keepalive: 0,
+        route: ConnectionRoute::Profile(profile_id),
+    };
+    let conn = connect_ssh(config, None, Some(running))
+        .await
+        .expect("connect_ssh through rterm-vpn.exe must complete SSH KEX and return server host key");
+    match conn {
+        SshConnection::HostKey(key) => {
+            eprintln!("VERIFIED SSH HOST KEY THROUGH RTERM-VPN: {} {}", key.algorithm, key.fingerprint);
+        }
+        SshConnection::Connected(_) => panic!("expected HostKey prompt when trusted=None"),
+    }
+    manager.stop_all();
 }

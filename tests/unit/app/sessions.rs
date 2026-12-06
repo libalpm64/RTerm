@@ -239,6 +239,7 @@ fn failed_metadata_save_rolls_back_folder_name_and_port() {
         connection: Connection::Telnet(crate::models::TelnetConfig {
             host: "fixture.invalid".into(),
             port: 23,
+            route: Default::default(),
         }),
     };
     app.session_folders.insert("Old".into());

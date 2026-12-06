@@ -609,6 +609,7 @@ fn remote_connection_status_does_not_enter_terminal_grid() {
             connection: Connection::Telnet(crate::models::TelnetConfig {
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().port(),
+                route: Default::default(),
             }),
         },
         None,

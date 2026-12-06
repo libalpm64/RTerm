@@ -74,6 +74,7 @@ pub(super) enum SshConnection {
 pub(super) async fn connect_ssh(
     config: SshConfig,
     trusted: Option<Key>,
+    vpn: Option<Arc<crate::vpn::RunningVpn>>,
 ) -> Result<SshConnection, String> {
     let options = client::Config {
         window_size: 8 * 1024 * 1024,
@@ -100,8 +101,23 @@ pub(super) async fn connect_ssh(
         trusted,
         declined: declined.clone(),
     };
-    let connect = client::connect(Arc::new(options), address, handler);
-    let mut session = match with_timeout("SSH connection", connect).await {
+    let connect_result = if let Some(vpn) = vpn {
+        let proxy = vpn.wait_ready_async(Duration::from_secs(20)).await?;
+        let stream = with_timeout(
+            "VPN/Proxy connection",
+            crate::proxy::connect_stream(&proxy, address.0, address.1),
+        )
+        .await?;
+        with_timeout(
+            "SSH connection",
+            client::connect_stream(Arc::new(options), stream, handler),
+        )
+        .await
+    } else {
+        let connect = client::connect(Arc::new(options), address, handler);
+        with_timeout("SSH connection", connect).await
+    };
+    let mut session = match connect_result {
         Ok(session) => session,
         Err(error) => {
             return match declined.lock().unwrap().take() {
@@ -540,11 +556,21 @@ pub(super) async fn open_shell(
 
 pub(super) async fn open_telnet(
     config: TelnetConfig,
+    vpn: Option<Arc<crate::vpn::RunningVpn>>,
     id: u32,
     events: Events,
 ) -> Result<Pipe, String> {
     let address = endpoint(&config.host, config.port);
-    let stream = with_timeout("Telnet connection", tokio::net::TcpStream::connect(address)).await?;
+    let stream = if let Some(vpn) = vpn {
+        let proxy = vpn.wait_ready_async(Duration::from_secs(20)).await?;
+        with_timeout(
+            "VPN/Proxy connection",
+            crate::proxy::connect_stream(&proxy, address.0, address.1),
+        )
+        .await?
+    } else {
+        with_timeout("Telnet connection", tokio::net::TcpStream::connect(address)).await?
+    };
     stream
         .set_nodelay(true)
         .map_err(|error| error.to_string())?;

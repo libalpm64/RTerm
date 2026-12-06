@@ -98,6 +98,9 @@ enum Action {
     AiRevoke,
     AiActivity,
     AiTunnelToggle,
+    VpnManager,
+    VpnAdd,
+    VpnStopAll,
 }
 
 pub(crate) struct App {
@@ -124,6 +127,9 @@ pub(crate) struct App {
     vault_key: Option<storage::VaultKey>,
     pub(crate) tunnel_profile: Option<crate::tunnel::Profile>,
     pub(crate) openai_tunnel: Option<crate::tunnel::Running>,
+    pub(crate) vpn_profiles: Vec<crate::vpn::VpnProfile>,
+    pub(crate) vpn: crate::vpn::VpnManager,
+    pub(crate) vpn_manager: Option<crate::dialogs::VpnManagerModal>,
     pub(crate) locked: bool,
     pub(crate) lock_form: crate::dialogs::LockForm,
     pub(crate) keys: KeyManager,
@@ -202,6 +208,11 @@ impl App {
             storage::load_profiles()
         };
         let mut vault_keys = Vec::new();
+        let mut vpn_profiles = if locked || !restore_sessions {
+            Vec::new()
+        } else {
+            storage::load_public_vpn_profiles()
+        };
         if restore_sessions
             && !locked
             && let Ok((vault, _)) = storage::load_vault("")
@@ -211,6 +222,9 @@ impl App {
                 folders = vault.session_folders;
             }
             vault_keys = vault.keys;
+            if !vault.vpn_profiles.is_empty() {
+                vpn_profiles = vault.vpn_profiles;
+            }
         }
         let history = restore_sessions
             .then(|| storage::load_setting("command_history"))
@@ -266,6 +280,9 @@ impl App {
             vault_key: None,
             tunnel_profile: None,
             openai_tunnel: None,
+            vpn_profiles,
+            vpn: Default::default(),
+            vpn_manager: None,
             locked,
             lock_form: Default::default(),
             keys: KeyManager::default(),
@@ -411,16 +428,18 @@ impl App {
         }
         // Keep a bounded in-memory history for the transfer queue, while
         // expired cards disappear from the compact overlay.
-        let mut completed: Vec<_> = self
-            .transfers
-            .iter()
-            .filter_map(|(id, transfer)| transfer.expires.map(|time| (time, id.clone())))
-            .collect();
-        if completed.len() > 200 {
-            completed.sort_unstable();
-            let excess = completed.len() - 200;
-            for (_, id) in completed.into_iter().take(excess) {
-                self.transfers.remove(&id);
+        if self.transfers.len() > 200 {
+            let mut completed: Vec<_> = self
+                .transfers
+                .iter()
+                .filter_map(|(id, transfer)| transfer.expires.map(|time| (time, id.clone())))
+                .collect();
+            if completed.len() > 200 {
+                completed.sort_unstable();
+                let excess = completed.len() - 200;
+                for (_, id) in completed.into_iter().take(excess) {
+                    self.transfers.remove(&id);
+                }
             }
         }
         self.transfer_conflicts
@@ -589,6 +608,9 @@ impl App {
             &key,
             true,
         )?;
+        if !self.vpn_profiles.is_empty() {
+            storage::save_vpn_profiles(&key, &self.vpn_profiles)?;
+        }
         self.vault_key = Some(key);
         self.vault_password = Some(password.into());
         Ok(())
@@ -596,6 +618,7 @@ impl App {
 
     pub(crate) fn forget_unlocked_vault(&mut self) {
         self.stop_tunnel();
+        self.vpn.stop_all();
         self.tunnel_profile = None;
         self.vault_key = None;
         self.vault_password = None;
@@ -610,6 +633,7 @@ impl App {
         self.vault_keys = vault.keys;
         self.agent.activity.load(vault.agent_audit);
         self.tunnel_profile = vault.openai_tunnel;
+        self.vpn_profiles = vault.vpn_profiles;
         self.vault_key = Some(key);
         self.vault_password = Some(password);
         self.restore_ssh_credentials();
@@ -630,6 +654,7 @@ impl App {
         self.transfer_conflicts.clear();
         self.explorer.folder_draft = None;
         self.dialog = None;
+        self.vpn_manager = None;
         self.message = None;
         self.keys = KeyManager::default();
         self.forget_unlocked_vault();
@@ -638,6 +663,7 @@ impl App {
         self.session_folders.clear();
         self.session_folder_ui = Default::default();
         self.vault_keys.clear();
+        self.vpn_profiles.clear();
         self.local_profiles.clear();
         self.forget_ssh_credentials();
         self.locked = true;
@@ -686,6 +712,73 @@ impl App {
         self.stop_tunnel();
         self.tunnel_profile = profile;
         Ok(())
+    }
+
+    pub(crate) fn save_vpn_profiles(&self) -> Result<(), String> {
+        if !self.persist_history {
+            return Ok(());
+        }
+        if let Some(key) = &self.vault_key {
+            storage::save_vpn_profiles(key, &self.vpn_profiles)
+        } else {
+            storage::save_public_vpn_profiles(&self.vpn_profiles)
+        }
+    }
+
+    pub(crate) fn add_vpn_profile(&mut self, profile: crate::vpn::VpnProfile) -> Result<(), String> {
+        profile.validate()?;
+        self.vpn_profiles.push(profile);
+        self.save_vpn_profiles()
+    }
+
+    pub(crate) fn delete_vpn_profile(&mut self, id: &str) -> Result<(), String> {
+        self.vpn.stop_profile(id);
+        self.vpn_profiles.retain(|p| p.id != id);
+        let mut sessions_changed = false;
+        for profile in &mut self.profiles {
+            if profile.network_route() == Some(&crate::models::ConnectionRoute::Profile(id.to_owned())) {
+                profile.set_network_route(crate::models::ConnectionRoute::UseActive);
+                sessions_changed = true;
+            }
+        }
+        if sessions_changed && self.persist_history {
+            self.save_profiles()?;
+        }
+        self.save_vpn_profiles()
+    }
+
+    pub(crate) fn assign_vpn_to_profiles(
+        &mut self,
+        indices: &[usize],
+        vpn_id: Option<&str>,
+    ) -> Result<(), String> {
+        if self.locked {
+            return Err("Unlock the vault first".into());
+        }
+        let route = match vpn_id {
+            Some(id) => crate::models::ConnectionRoute::Profile(id.to_owned()),
+            None => crate::models::ConnectionRoute::UseActive,
+        };
+        let mut changed = false;
+        for &idx in indices {
+            if let Some(profile) = self.profiles.get_mut(idx)
+                && profile.network_route() != Some(&route)
+                && profile.set_network_route(route.clone())
+            {
+                changed = true;
+            }
+        }
+        if changed && self.persist_history {
+            self.save_profiles()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vpn_tabs(&self) -> std::collections::HashSet<String> {
+        self.ssh_tabs
+            .values()
+            .filter_map(|state| state.vpn_profile_id().map(str::to_owned))
+            .collect()
     }
 
     pub(crate) fn ensure_local(&mut self) {
@@ -768,6 +861,8 @@ impl App {
 
     fn start_remote_connection(&mut self, tab: u64, profile: Profile, save: Option<Option<usize>>) {
         let mut host_verification = None;
+        let helper_path = std::path::PathBuf::from(self.settings.get("vpn_helper_path"));
+        let context = self.backend.context().clone();
         let (command, terminal_type) = match &profile.connection {
             Connection::Ssh { config, .. } | Connection::Sftp { config } => {
                 let mut config = config.clone();
@@ -779,6 +874,31 @@ impl App {
                 if config.key_name.is_some() {
                     config.vault_pass = self.vault_password.clone();
                 }
+                let vpn = match self.vpn.resolve_route(
+                    &config.route,
+                    &self.vpn_profiles,
+                    &helper_path,
+                    &context,
+                ) {
+                    Ok(vpn) => vpn,
+                    Err(error) => {
+                        self.remote_connection_failed(tab, &error);
+                        return;
+                    }
+                };
+                if let Some(running) = &vpn
+                    && let Some(terminal) = self.terminals.iter_mut().find(|term| term.tab == tab)
+                {
+                    let note = match running.status() {
+                        crate::vpn::VpnStatus::Ready { .. } => {
+                            format!("\x1b[90m[Routing via VPN: {}]\x1b[0m\r\n", running.profile_name)
+                        }
+                        _ => {
+                            format!("\x1b[90m[Auto-connecting VPN: {}…]\x1b[0m\r\n", running.profile_name)
+                        }
+                    };
+                    terminal.receive(note.as_bytes());
+                }
                 let host = crate::host_keys::target(&config.host, config.port);
                 let trusted = match self.host_trust.store.list() {
                     Ok(mut entries) => entries.remove(&host),
@@ -789,14 +909,51 @@ impl App {
                 };
                 host_verification = Some((host, trusted.clone()));
                 (
-                    Command::Ssh { config, trusted },
+                    Command::Ssh {
+                        config,
+                        trusted,
+                        vpn,
+                    },
                     match &profile.connection {
                         Connection::Ssh { terminal, .. } => Some(terminal.clone()),
                         _ => None,
                     },
                 )
             }
-            Connection::Telnet(config) => (Command::Telnet(config.clone()), None),
+            Connection::Telnet(config) => {
+                let vpn = match self.vpn.resolve_route(
+                    &config.route,
+                    &self.vpn_profiles,
+                    &helper_path,
+                    &context,
+                ) {
+                    Ok(vpn) => vpn,
+                    Err(error) => {
+                        self.remote_connection_failed(tab, &error);
+                        return;
+                    }
+                };
+                if let Some(running) = &vpn
+                    && let Some(terminal) = self.terminals.iter_mut().find(|term| term.tab == tab)
+                {
+                    let note = match running.status() {
+                        crate::vpn::VpnStatus::Ready { .. } => {
+                            format!("\x1b[90m[Routing via VPN: {}]\x1b[0m\r\n", running.profile_name)
+                        }
+                        _ => {
+                            format!("\x1b[90m[Auto-connecting VPN: {}…]\x1b[0m\r\n", running.profile_name)
+                        }
+                    };
+                    terminal.receive(note.as_bytes());
+                }
+                (
+                    Command::Telnet {
+                        config: config.clone(),
+                        vpn,
+                    },
+                    None,
+                )
+            }
             Connection::Serial(config) => (Command::Serial(config.clone()), None),
             Connection::Local { .. } => unreachable!(),
         };
@@ -1003,6 +1160,8 @@ impl App {
         if let Some(ssh) = self.ssh_tabs.remove(&tab) {
             self.agent.revoke_session(ssh.session_id);
         }
+        let in_use = self.vpn_tabs();
+        self.vpn.retain_in_use(&in_use);
         self.agent.remove_display(tab);
         self.local_profiles.remove(&tab);
         if terminal.kind == Kind::Local {
@@ -1056,12 +1215,22 @@ impl App {
             .any(|term| Some(term.tab) == self.active && term.kind == Kind::Sftp)
     }
 
+    /// True whenever any modal overlay (dialog, error message, VPN manager,
+    /// SSH host-trust prompt/viewer, or agent approval modal) is blocking the workspace.
+    pub(crate) fn modal_blocking(&self) -> bool {
+        self.dialog.is_some()
+            || self.vpn_manager.is_some()
+            || self.message.is_some()
+            || self.host_trust.blocking()
+            || self.agent.blocks_terminal_input()
+    }
+
+    pub(crate) fn modal_or_popup_blocking(&self, context: &egui::Context) -> bool {
+        self.modal_blocking() || egui::Popup::is_any_open(context)
+    }
+
     pub(crate) fn file_interaction_allowed(&self) -> bool {
-        !self.locked
-            && self.dialog.is_none()
-            && self.message.is_none()
-            && !self.host_trust.blocking()
-            && !self.agent.blocks_terminal_input()
+        !self.locked && !self.modal_blocking()
     }
 
     pub(crate) fn file_workspace_active(&self) -> bool {
@@ -1293,6 +1462,25 @@ impl App {
                 } else if let Err(error) = self.connect_tunnel(context) {
                     self.fail(error);
                 }
+            }
+            Action::VpnManager => {
+                if self.vpn_manager.is_none() {
+                    self.vpn_manager = Some(crate::dialogs::VpnManagerModal::new(
+                        self.settings.get("vpn_helper_path").to_owned(),
+                    ));
+                }
+            }
+            Action::VpnAdd => {
+                if let Some(modal) = &mut self.vpn_manager {
+                    modal.open_add();
+                } else {
+                    self.vpn_manager = Some(crate::dialogs::VpnManagerModal::new_add(
+                        self.settings.get("vpn_helper_path").to_owned(),
+                    ));
+                }
+            }
+            Action::VpnStopAll => {
+                self.vpn.stop_all();
             }
         }
     }

@@ -2,10 +2,11 @@ use eframe::egui::{self, Align, RichText, Sense, vec2};
 
 use crate::{
     app::App,
-    models::{Connection, Profile, SerialConfig, SshConfig, SshKey, TelnetConfig},
+    models::{Connection, ConnectionRoute, Profile, SerialConfig, SshConfig, SshKey, TelnetConfig},
     storage,
     terminal::Kind,
     theme::{self, Icon, Theme},
+    vpn::VpnProfile,
 };
 
 use super::{
@@ -42,6 +43,8 @@ pub(crate) struct ConnectForm {
     serial_port: String,
     baud: String,
     bits: String,
+    route: ConnectionRoute,
+    vpn_filter: String,
     save: bool,
     index: Option<usize>,
     disk_keys: Vec<(String, String)>,
@@ -69,6 +72,8 @@ impl ConnectForm {
             serial_port: String::new(),
             baud: settings.get("serial_default_baud").into(),
             bits: settings.get("serial_default_bits").into(),
+            route: ConnectionRoute::UseActive,
+            vpn_filter: String::new(),
             save: true,
             index: None,
             disk_keys: Vec::new(),
@@ -101,6 +106,7 @@ impl ConnectForm {
                 form.key_name.clone_from(&config.key_name);
                 form.key_path = config.key_path.clone().unwrap_or_default();
                 form.key_passphrase = config.key_passphrase.clone().unwrap_or_default();
+                form.route = config.route.clone();
                 form.authentication = if config.use_agent {
                     Authentication::Agent
                 } else if config.key_path.is_some() || config.key_name.is_some() {
@@ -113,6 +119,7 @@ impl ConnectForm {
             Connection::Telnet(config) => {
                 form.host.clone_from(&config.host);
                 form.telnet_port = config.port.to_string();
+                form.route = config.route.clone();
             }
             Connection::Serial(config) => {
                 form.serial_port.clone_from(&config.port);
@@ -168,6 +175,7 @@ impl ConnectForm {
                     compression: Some(app.settings.on("ssh_compression")),
                     keepalive: app.settings.get("ssh_keepalive").parse().unwrap_or(0),
                     use_agent: self.authentication == Authentication::Agent,
+                    route: self.route.clone(),
                 };
                 if self.kind == Kind::Sftp {
                     Connection::Sftp { config }
@@ -181,6 +189,7 @@ impl ConnectForm {
             Kind::Telnet => Connection::Telnet(TelnetConfig {
                 host: required(&self.host, "Host")?,
                 port: number_value("Port", &self.telnet_port, 1..=65535)? as u16,
+                route: self.route.clone(),
             }),
             Kind::Serial => Connection::Serial(SerialConfig {
                 port: required(&self.serial_port, "Serial port")?,
@@ -216,6 +225,7 @@ impl ConnectForm {
         ui: &mut egui::Ui,
         t: Theme,
         keys: &[SshKey],
+        vpn_profiles: &[VpnProfile],
         agent_enabled: bool,
     ) {
         let previous = Kind::ALL
@@ -244,22 +254,30 @@ impl ConnectForm {
             ui.add_space(FIELD_GAP);
             match self.kind {
                 Kind::Local => self.show_local(ui, t),
-                Kind::Ssh | Kind::Sftp => self.show_ssh(ui, t, keys, agent_enabled),
-                Kind::Telnet => field_pair(
-                    ui,
-                    PORT_WIDTH,
-                    |ui| {
-                        form_field(
-                            ui,
-                            t,
-                            "Host",
-                            &mut self.host,
-                            "Hostname or IP address",
-                            false,
-                        )
-                    },
-                    |ui| form_field(ui, t, "Port", &mut self.telnet_port, "", false),
-                ),
+                Kind::Ssh | Kind::Sftp => {
+                    self.show_ssh(ui, t, keys, agent_enabled);
+                    ui.add_space(FIELD_GAP);
+                    self.show_route(ui, t, vpn_profiles);
+                }
+                Kind::Telnet => {
+                    field_pair(
+                        ui,
+                        PORT_WIDTH,
+                        |ui| {
+                            form_field(
+                                ui,
+                                t,
+                                "Host",
+                                &mut self.host,
+                                "Hostname or IP address",
+                                false,
+                            )
+                        },
+                        |ui| form_field(ui, t, "Port", &mut self.telnet_port, "", false),
+                    );
+                    ui.add_space(FIELD_GAP);
+                    self.show_route(ui, t, vpn_profiles);
+                }
                 Kind::Serial => self.show_serial(ui, t),
             }
             ui.add_space(18.0);
@@ -274,6 +292,82 @@ impl ConnectForm {
                 ui.colored_label(t.red, error);
             }
         });
+    }
+
+    fn show_route(&mut self, ui: &mut egui::Ui, t: Theme, vpn_profiles: &[VpnProfile]) {
+        let mut use_vpn = matches!(self.route, ConnectionRoute::Profile(_));
+        ui.horizontal(|ui| {
+            ui.label(crate::i18n::tr(ui, "Use VPN"));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                toggle(ui, "Use VPN", &mut use_vpn, t);
+            });
+        });
+
+        if use_vpn {
+            if !matches!(self.route, ConnectionRoute::Profile(_))
+                && let Some(first) = vpn_profiles.first()
+            {
+                self.route = ConnectionRoute::Profile(first.id.clone());
+            }
+            ui.add_space(6.0);
+            if vpn_profiles.is_empty() {
+                ui.label(
+                    RichText::new(crate::i18n::tr(
+                        ui,
+                        "No VPN profiles saved yet. Add one from VPN → Manage VPNs & Proxies…",
+                    ))
+                    .size(11.0)
+                    .color(t.muted),
+                );
+            } else {
+                let needle = self.vpn_filter.trim().to_ascii_lowercase();
+                let filtered: Vec<&VpnProfile> = vpn_profiles
+                    .iter()
+                    .filter(|p| {
+                        needle.is_empty()
+                            || p.name.to_ascii_lowercase().contains(&needle)
+                            || p.kind_label().to_ascii_lowercase().contains(&needle)
+                            || p.summary().to_ascii_lowercase().contains(&needle)
+                    })
+                    .collect();
+                let selected_label = match &self.route {
+                    ConnectionRoute::Profile(id) => vpn_profiles
+                        .iter()
+                        .find(|p| p.id == *id)
+                        .map(|p| format!("{} [{}]", p.name, p.kind_label()))
+                        .unwrap_or_else(|| "Select a VPN profile…".to_owned()),
+                    _ => "Select a VPN profile…".to_owned(),
+                };
+                ui.horizontal_top(|ui| {
+                    let gap = 8.0;
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let filter_w = 152.0;
+                    let select_w = (ui.available_width() - filter_w - gap).max(140.0);
+                    let col = egui::Layout::top_down(Align::Min);
+                    ui.allocate_ui_with_layout(vec2(filter_w, CONTROL_HEIGHT), col, |ui| {
+                        input(ui, t, &mut self.vpn_filter, "Filter VPN…", false);
+                    });
+                    ui.allocate_ui_with_layout(vec2(select_w, CONTROL_HEIGHT), col, |ui| {
+                        select(ui, "vpn-profile-select", &selected_label, |ui| {
+                            if filtered.is_empty() {
+                                ui.label(RichText::new("No matching VPN profiles").color(t.muted));
+                            } else {
+                                for profile in filtered {
+                                    ui.selectable_value(
+                                        &mut self.route,
+                                        ConnectionRoute::Profile(profile.id.clone()),
+                                        format!("{} [{}]", profile.name, profile.kind_label()),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+        } else if matches!(self.route, ConnectionRoute::Profile(_)) {
+            self.route = ConnectionRoute::UseActive;
+            self.vpn_filter.clear();
+        }
     }
 
     fn show_local(&mut self, ui: &mut egui::Ui, t: Theme) {

@@ -23,6 +23,13 @@ impl SshTab {
         }
     }
 
+    pub(super) fn vpn_profile_id(&self) -> Option<&str> {
+        match self.profile.network_route() {
+            Some(crate::models::ConnectionRoute::Profile(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
     pub(super) fn connected(&mut self) {
         self.connected_once = true;
         self.retry_at = None;
@@ -37,9 +44,13 @@ impl SshTab {
     }
 
     pub(super) fn connection_failed(&mut self, error: &str) {
-        // Rejected credentials require user attention. SSH connection errors
-        // are retried for a tab that authenticated successfully before.
-        if error.starts_with("SSH connection") || error == "Backend disconnected" {
+        // Rejected credentials require user attention. Transient SSH and VPN/proxy
+        // connection errors are retried for a tab that authenticated successfully before.
+        if error.starts_with("SSH connection")
+            || error.starts_with("VPN/Proxy connection")
+            || error == "SSH authentication timed out"
+            || error == "Backend disconnected"
+        {
             self.schedule();
         }
     }

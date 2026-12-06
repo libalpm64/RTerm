@@ -36,6 +36,7 @@ SignedUninstaller=yes
 [Files]
 Source: "{#BinDir}\rterm.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\rterm-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\rterm-vpn.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#BinDir}\tunnel\tunnel-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\tunnel\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\..\assets\Inter-OFL.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion

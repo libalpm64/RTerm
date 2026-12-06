@@ -434,7 +434,8 @@ impl App {
                 "Ready"
             }
         });
-        let time = chrono::Local::now().format("%m/%d/%Y %H:%M");
+        let now = chrono::Local::now();
+        let time = now.format("%m/%d/%Y %H:%M");
         theme::label(
             ui,
             rect.with_max_x(rect.left() + 118.0).shrink2(vec2(8.0, 0.0)),
@@ -492,7 +493,9 @@ impl App {
             );
             right = left;
         }
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let secs_until_next_min = (60 - chrono::Timelike::second(&now)).max(1);
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs(u64::from(secs_until_next_min)));
     }
 
     fn bottom_panel(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -543,12 +546,9 @@ impl App {
             return;
         }
         let body = rect.with_min_y(header.bottom());
-        let input = self.dialog.is_none()
-            && self.message.is_none()
-            && !self.host_trust.blocking()
-            && !self.agent.blocks_terminal_input()
-            && !egui::Popup::is_any_open(ui.ctx())
-            && ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
+        let modal_blocked = self.modal_or_popup_blocking(ui.ctx());
+        let input =
+            !modal_blocked && ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
         if input && let Some(tab) = self.bottom_shell.as_ref().map(|term| term.tab) {
             self.wheel_zoom(ui, body, tab);
         }
@@ -563,7 +563,7 @@ impl App {
                 self.bottom_request_focus = false;
                 self.bottom_focus = true;
                 self.focus_terminal = false;
-            } else if self.bottom_request_focus && self.dialog.is_none() && self.message.is_none() {
+            } else if self.bottom_request_focus && !modal_blocked {
                 // egui retains the just-closed modal layer for one more frame.
                 // Do not consume a focus request until the workspace can interact.
                 ui.ctx().request_repaint();
@@ -674,11 +674,7 @@ impl App {
         let toolbar = top_band(body, 22.0);
         self.toolbar(ui, toolbar);
         let body = rect.with_min_y(toolbar.bottom());
-        let input = self.dialog.is_none()
-            && self.message.is_none()
-            && !self.host_trust.blocking()
-            && !self.agent.blocks_terminal_input()
-            && !egui::Popup::is_any_open(ui.ctx())
+        let input = !self.modal_or_popup_blocking(ui.ctx())
             && ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
         let mut panes = self.splits.layout(ui, body, self.active, self.theme, input);
         if self.splits.divider_interacted {
@@ -769,7 +765,7 @@ impl App {
             if request_focus {
                 self.focus_terminal = false;
                 self.bottom_focus = false;
-            } else if self.focus_terminal && self.dialog.is_none() && self.message.is_none() {
+            } else if self.focus_terminal && !self.modal_or_popup_blocking(ui.ctx()) {
                 ui.ctx().request_repaint();
             }
             let keyboard_owner = self.active.filter(|_| !self.bottom_focus);
@@ -969,7 +965,7 @@ impl App {
             );
             rect.with_min_y(search.bottom())
         };
-        let filter = self.active_filter.to_lowercase();
+        let filter = (!self.active_filter.is_empty()).then(|| self.active_filter.to_lowercase());
         let mut selected = None;
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -980,7 +976,9 @@ impl App {
         theme::compact_list(list.height()).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for terminal in &self.terminals {
-                if !terminal.name.to_lowercase().contains(&filter) {
+                if let Some(needle) = &filter
+                    && !terminal.name.to_lowercase().contains(needle)
+                {
                     continue;
                 }
                 let (row, response) =
@@ -1345,11 +1343,7 @@ impl App {
         if !raw.focused
             || self.file_workspace_active()
             || self.locked
-            || self.dialog.is_some()
-            || self.message.is_some()
-            || self.agent.blocks_terminal_input()
-            || self.host_trust.blocking()
-            || egui::Popup::is_any_open(context)
+            || self.modal_or_popup_blocking(context)
             || raw
                 .events
                 .iter()
@@ -1496,12 +1490,7 @@ impl eframe::App for App {
             self.session_folder_ui.cancel(context);
         }
         self.settle_wheel_zoom(context);
-        if self.dialog.is_none()
-            && self.message.is_none()
-            && !self.locked
-            && !self.host_trust.blocking()
-            && !self.agent.blocks_terminal_input()
-        {
+        if !self.locked && !self.modal_blocking() {
             self.shortcuts(context);
         }
         egui::CentralPanel::default()
@@ -1608,11 +1597,7 @@ impl eframe::App for App {
                     );
                 }
                 if self.bottom_open
-                    && self.dialog.is_none()
-                    && self.message.is_none()
-                    && !self.host_trust.blocking()
-                    && !self.agent.blocks_terminal_input()
-                    && !egui::Popup::is_any_open(context)
+                    && !self.modal_or_popup_blocking(context)
                     && ui.memory(|memory| memory.allows_interaction(ui.layer_id()))
                     && (self.bottom_request_focus
                         || (ui.input(|input| {
@@ -1652,6 +1637,7 @@ impl eframe::App for App {
                 }
             });
         self.show_dialogs(context);
+        self.show_vpn_manager(context);
         self.show_agent_activity(context);
         if self.host_trust.blocking() {
             self.show_host_trust(context);

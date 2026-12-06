@@ -186,65 +186,92 @@ impl SessionService {
                 session
             }
         };
-        match action {
+        let result = match action {
             RemoteAction::List(path) => {
-                let (path, files) = list_directory(&sftp, &path).await?;
-                let mut entries = Vec::new();
-                for file in files {
-                    if entries.len() == MAX_DIRECTORY_ENTRIES {
-                        return Err(format!(
-                            "Remote directory exceeds {MAX_DIRECTORY_ENTRIES} entries"
-                        ));
+                match list_directory(&sftp, &path).await {
+                    Ok((path, files)) => {
+                        let mut entries = Vec::new();
+                        let mut limit_err = None;
+                        for file in files {
+                            if entries.len() == MAX_DIRECTORY_ENTRIES {
+                                limit_err = Some(format!(
+                                    "Remote directory exceeds {MAX_DIRECTORY_ENTRIES} entries"
+                                ));
+                                break;
+                            }
+                            let name = file.file_name();
+                            if name.len() > MAX_ENTRY_NAME_BYTES {
+                                limit_err = Some("Remote filename exceeds 4096 bytes".into());
+                                break;
+                            }
+                            let metadata = file.metadata();
+                            entries.push(Entry {
+                                name,
+                                directory: file.file_type().is_dir(),
+                                size: metadata.len(),
+                                permissions: metadata.permissions.map(|mode| mode & 0o777),
+                                modified: metadata
+                                    .mtime
+                                    .and_then(|seconds| {
+                                        chrono::DateTime::from_timestamp(i64::from(seconds), 0)
+                                    })
+                                    .map(|time| time.with_timezone(&chrono::Local)),
+                            });
+                        }
+                        match limit_err {
+                            Some(err) => Err(err),
+                            None => Ok(Reply::Files { path, entries }),
+                        }
                     }
-                    let name = file.file_name();
-                    if name.len() > MAX_ENTRY_NAME_BYTES {
-                        return Err("Remote filename exceeds 4096 bytes".into());
-                    }
-                    let metadata = file.metadata();
-                    entries.push(Entry {
-                        name,
-                        directory: file.file_type().is_dir(),
-                        size: metadata.len(),
-                        permissions: metadata.permissions.map(|mode| mode & 0o777),
-                        modified: metadata
-                            .mtime
-                            .and_then(|seconds| {
-                                chrono::DateTime::from_timestamp(i64::from(seconds), 0)
-                            })
-                            .map(|time| time.with_timezone(&chrono::Local)),
-                    });
+                    Err(err) => Err(err),
                 }
-                Ok(Reply::Files { path, entries })
             }
             RemoteAction::CreateFolder { directory, name } => {
                 if !directory.starts_with('/') {
-                    return Err("Choose an absolute SFTP directory".into());
+                    Err("Choose an absolute SFTP directory".into())
+                } else if name.trim().is_empty() {
+                    Err("Enter a folder name".into())
+                } else {
+                    match safe_name(&name) {
+                        Ok(safe) => {
+                            let path = join_remote(&directory, safe);
+                            // MKDIR is exclusive: an existing file or directory is never replaced.
+                            sftp.create_dir(path)
+                                .await
+                                .map(|()| Reply::Done)
+                                .map_err(to_error)
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
-                if name.trim().is_empty() {
-                    return Err("Enter a folder name".into());
-                }
-                let path = join_remote(&directory, safe_name(&name)?);
-                // MKDIR is exclusive: an existing file or directory is never replaced.
-                sftp.create_dir(path).await.map_err(to_error)?;
-                Ok(Reply::Done)
             }
             RemoteAction::Rename { from, to } => {
                 if from == to {
-                    return Ok(Reply::Done);
+                    Ok(Reply::Done)
+                } else {
+                    match sftp.try_exists(&to).await.map_err(to_error) {
+                        Ok(true) => Err("Destination already exists".into()),
+                        Ok(false) => sftp
+                            .rename(from, to)
+                            .await
+                            .map(|()| Reply::Done)
+                            .map_err(to_error),
+                        Err(err) => Err(err),
+                    }
                 }
-                if sftp.try_exists(&to).await.map_err(to_error)? {
-                    return Err("Destination already exists".into());
-                }
-                sftp.rename(from, to).await.map_err(to_error)?;
-                Ok(Reply::Done)
             }
             RemoteAction::Delete { path, directory } => {
                 if directory {
-                    sftp.remove_dir(path).await.map_err(to_error)?;
+                    sftp.remove_dir(path)
+                        .await
+                        .map(|()| Reply::Done)
+                        .map_err(to_error)
                 } else {
-                    sftp.remove_file(path).await.map_err(to_error)?;
+                    sftp.remove_file(path)
+                        .await
+                        .map(|()| Reply::Done)
+                        .map_err(to_error)
                 }
-                Ok(Reply::Done)
             }
             RemoteAction::Upload {
                 local,
@@ -262,8 +289,8 @@ impl SessionService {
                     } else {
                         TransferOutcome::Skipped
                     })
-                })?;
-                Ok(Reply::Done)
+                })
+                .map(|()| Reply::Done)
             }
             RemoteAction::UploadTree {
                 local,
@@ -280,8 +307,8 @@ impl SessionService {
                     } else {
                         TransferOutcome::Skipped
                     })
-                })?;
-                Ok(Reply::Done)
+                })
+                .map(|()| Reply::Done)
             }
             RemoteAction::Download {
                 remote,
@@ -303,10 +330,16 @@ impl SessionService {
                     } else {
                         TransferOutcome::Skipped
                     })
-                })?;
-                Ok(Reply::Done)
+                })
+                .map(|()| Reply::Done)
             }
+        };
+        if let Err(err) = &result
+            && is_broken_sftp_channel(err)
+        {
+            self.session = None;
         }
+        result
     }
 
     fn transfer(
@@ -487,6 +520,22 @@ async fn transfer_rate(events: &Events, id: &str, text: String, percent: f32, ra
             error: false,
         })
         .await;
+}
+
+fn is_broken_sftp_channel(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "closed",
+        "eof",
+        "broken pipe",
+        "connection reset",
+        "timed out",
+        "timeout",
+        "channel",
+        "transport",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn to_error(error: impl std::fmt::Display) -> String {

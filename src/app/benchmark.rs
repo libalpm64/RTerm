@@ -108,6 +108,7 @@ impl Transport {
                     key_passphrase: None,
                     use_agent: false,
                     keepalive: 0,
+                    route: Default::default(),
                 },
                 terminal: "xterm-256color".into(),
             },

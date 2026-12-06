@@ -1,3 +1,15 @@
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConnectionRoute {
+    /// Follow RTerm's active VPN/Proxy service when enabled, or connect directly otherwise.
+    #[default]
+    UseActive,
+    /// Always connect directly, bypassing any active RTerm VPN/Proxy service.
+    Direct,
+    /// Always route this session through a specific saved VPN/Proxy profile ID.
+    Profile(String),
+}
+
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SshConfig {
     pub(crate) host: String,
@@ -19,12 +31,16 @@ pub(crate) struct SshConfig {
     pub(crate) use_agent: bool,
     #[serde(default)]
     pub(crate) keepalive: u64,
+    #[serde(default)]
+    pub(crate) route: ConnectionRoute,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub(crate) struct TelnetConfig {
     pub(crate) host: String,
     pub(crate) port: u16,
+    #[serde(default)]
+    pub(crate) route: ConnectionRoute,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -102,6 +118,28 @@ impl Profile {
             Connection::Ssh { config, .. } | Connection::Sftp { config } => config.port = port,
             Connection::Telnet(config) => config.port = port,
             _ => {}
+        }
+    }
+
+    pub(crate) fn network_route(&self) -> Option<&ConnectionRoute> {
+        match &self.connection {
+            Connection::Ssh { config, .. } | Connection::Sftp { config } => Some(&config.route),
+            Connection::Telnet(config) => Some(&config.route),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_network_route(&mut self, route: ConnectionRoute) -> bool {
+        match &mut self.connection {
+            Connection::Ssh { config, .. } | Connection::Sftp { config } => {
+                config.route = route;
+                true
+            }
+            Connection::Telnet(config) => {
+                config.route = route;
+                true
+            }
+            _ => false,
         }
     }
 

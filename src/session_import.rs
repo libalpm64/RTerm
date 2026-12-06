@@ -120,6 +120,7 @@ impl Host<'_> {
                     key_passphrase,
                     use_agent: false,
                     keepalive: 0,
+                    route: Default::default(),
                 },
                 terminal: "xterm-256color".into(),
             }
@@ -127,6 +128,7 @@ impl Host<'_> {
             Connection::Telnet(TelnetConfig {
                 host: host.into(),
                 port,
+                route: Default::default(),
             })
         };
         Some(Profile {

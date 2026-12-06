@@ -10,7 +10,7 @@ static RULES: LazyLock<Vec<(Regex, Color32)>> = LazyLock::new(|| {
         (r"\b(sudo|rm|dd|mkfs|shutdown|reboot|halt|poweroff)\b", 0xff0000),
         (r"\b(ls|cd|grep|awk|sed|cat|less|more|tail|head|find|ssh|scp|git|docker|npm|cargo|pip|python|gcc|make|apt|yum|dnf|systemctl|journalctl)\b", 0xffff00),
         (r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", 0xff00ff),
-        (r"/[a-zA-Z0-9._/-]+|\b[drwx-]{10}\b|\$[a-zA-Z_][a-zA-Z0-9_]*\b", 0x00ffff),
+        (r"/[a-zA-Z0-9._/-]+|(?:[dlcbsp][r-][w-][xstST-]|-r[w-][xstST-]|--w[xstST-]|---[xstST-])[r-][w-][xstST-][r-][w-][xstST-]|\$[a-zA-Z_][a-zA-Z0-9_]*\b", 0x00ffff),
         (r"(?i)\b(error|failed|denied|fatal|invalid)\b", 0xff0000),
     ].into_iter().map(|(regex, hex)| (Regex::new(regex).unwrap(), color(hex))).collect()
 });

@@ -11,6 +11,7 @@ mod connect;
 mod keys;
 mod settings;
 mod tunnel;
+mod vpn;
 mod widgets;
 
 use settings::SettingsSection;
@@ -19,6 +20,7 @@ use widgets::{DIALOG_INSET, form_field};
 pub(crate) use connect::ConnectForm;
 pub(crate) use keys::KeyManager;
 pub(crate) use settings::Settings;
+pub(crate) use vpn::VpnManagerModal;
 
 pub(crate) enum Dialog {
     Connect(Box<ConnectForm>),
@@ -26,6 +28,7 @@ pub(crate) enum Dialog {
         draft: Settings,
         password: String,
         tunnel: tunnel::Draft,
+        existing_vault: bool,
         session_import_summary: Option<crate::session_import::Summary>,
     },
     About,
@@ -70,6 +73,7 @@ impl Dialog {
             draft: settings.clone(),
             password: String::new(),
             tunnel: tunnel::Draft::new(profile),
+            existing_vault: storage::vault_exists(),
             session_import_summary: None,
         }
     }
@@ -129,7 +133,13 @@ impl App {
                 }
                 match &mut dialog {
                     Dialog::Connect(form) => {
-                        form.show(ui, t, &self.vault_keys, self.settings.on("ssh_agent"));
+                        form.show(
+                            ui,
+                            t,
+                            &self.vault_keys,
+                            &self.vpn_profiles,
+                            self.settings.on("ssh_agent"),
+                        );
                         match footer(ui, t, Some("Cancel"), "Connect", false) {
                             Choice::Cancel => true,
                             Choice::Yes => match form.submit(self) {
@@ -142,9 +152,9 @@ impl App {
                             Choice::None => false,
                         }
                     }
-                    Dialog::Settings { draft, password, tunnel, session_import_summary } => {
+                    Dialog::Settings { draft, password, tunnel, existing_vault, session_import_summary } => {
                         let mut connect = false;
-                        let existing_vault = storage::vault_exists();
+                        let existing_vault = *existing_vault;
                         let unlocked = self.vault_password.is_some();
                         let tunnel_vault_ready = unlocked && draft.on("vault_enabled");
                         let mut export = false;
@@ -449,11 +459,71 @@ impl App {
             });
             if response.inner || response.should_close() {
                 self.message = None;
-                if self.dialog.is_none() {
+                if !self.modal_blocking() {
                     self.focus_terminal_after_dialog();
                     context.request_repaint();
                 }
             }
+        }
+    }
+
+    pub(crate) fn show_vpn_manager(&mut self, context: &egui::Context) {
+        if self.locked {
+            self.vpn_manager = None;
+            return;
+        }
+        let Some(mut modal) = self.vpn_manager.take() else {
+            return;
+        };
+        let unlocked = self.vault_password.is_some();
+        let (close, action) = modal.show(
+            context,
+            self.theme,
+            &self.vpn_profiles,
+            &self.profiles,
+            &self.session_folders,
+            &self.vpn,
+            unlocked,
+        );
+        match action {
+            vpn::VpnUiAction::None => {}
+            vpn::VpnUiAction::StopProfiles(ids) => {
+                for id in ids {
+                    self.vpn.stop_profile(&id);
+                }
+            }
+            vpn::VpnUiAction::AddProfile(profile) => {
+                if let Err(error) = self.add_vpn_profile(profile) {
+                    self.fail(error);
+                }
+            }
+            vpn::VpnUiAction::DeleteProfiles(ids) => {
+                for id in ids {
+                    if let Err(error) = self.delete_vpn_profile(&id) {
+                        self.fail(error);
+                        break;
+                    }
+                }
+            }
+            vpn::VpnUiAction::AssignServers { indices, vpn_id } => {
+                if let Err(error) = self.assign_vpn_to_profiles(&indices, vpn_id.as_deref()) {
+                    self.fail(error);
+                }
+            }
+            vpn::VpnUiAction::SaveHelperPath(path) => {
+                self.settings.set("vpn_helper_path", path);
+                if let Err(error) = self.settings.save() {
+                    self.fail(error);
+                }
+            }
+        }
+        if close {
+            if !self.modal_blocking() {
+                self.focus_terminal_after_dialog();
+                context.request_repaint();
+            }
+        } else {
+            self.vpn_manager = Some(modal);
         }
     }
 
@@ -610,11 +680,13 @@ impl App {
                 .password(!self.lock_form.visible)
                 .hint_text(crate::i18n::tr(ui, "Password"))
                 .font(t.chrome_font(14.0))
+                .min_size(input.size())
+                .align(Align2::LEFT_CENTER)
                 .margin(egui::Margin {
                     left: 12,
                     right: 40,
-                    top: 8,
-                    bottom: 8,
+                    top: 6,
+                    bottom: 6,
                 }),
         );
         if !response.has_focus() && self.dialog.is_none() && self.message.is_none() {
