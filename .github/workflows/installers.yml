@@ -67,12 +67,14 @@ jobs:
           path: target/tunnel-release
       - run: cargo build --release --locked --bins
       - run: .\target\release\rterm-agent.exe --version
+      - run: cargo build --release --locked --manifest-path rterm-vpn/Cargo.toml
+      - run: .\rterm-vpn\target\release\rterm-vpn.exe --version
       - shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress; if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' } }
           ./packaging/windows/package.ps1
-      - name: Verify installed Windows tunnel client
+      - name: Verify installed Windows bundled helpers
         shell: pwsh
         run: |
           $installer = Get-ChildItem dist/RTerm-*-windows-x64-setup.exe | Select-Object -First 1
@@ -81,6 +83,8 @@ jobs:
           $result = Start-Process -FilePath $installer.FullName -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $installDir + '"')) -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Installation failed: $($result.ExitCode)" }
           try {
+            & (Join-Path $installDir 'rterm-vpn.exe') --version
+            if ($LASTEXITCODE -ne 0) { throw 'Installed rterm-vpn failed' }
             & (Join-Path $installDir 'tunnel-client.exe') --version
             if ($LASTEXITCODE -ne 0) { throw 'Installed tunnel-client failed' }
             foreach ($notice in @('tunnel-client-LICENSE', 'tunnel-client-NOTICE', 'tunnel-client-THIRD-PARTY-LICENSES.txt', 'tunnel-client.spdx.json')) {
@@ -135,17 +139,22 @@ jobs:
           test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
       - run: cargo build --release --locked --bins
       - run: target/release/rterm-agent --version
+      - run: cargo build --release --locked --manifest-path rterm-vpn/Cargo.toml
+      - run: rterm-vpn/target/release/rterm-vpn --version
       - shell: bash
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then exit 1; fi
           sh packaging/macos/package.sh target/release "$version" ${{ matrix.arch }} dist
-      - name: Verify macOS package tunnel payload
+      - name: Verify macOS package helper payloads
         shell: bash
         run: |
           stage=$(mktemp -d)
           trap 'rm -rf "$stage"' EXIT
           pkgutil --expand-full dist/RTerm-*-macos-${{ matrix.arch }}.pkg "$stage/expanded"
+          vpn=$(find "$stage/expanded" -type f -path '*/Applications/RTerm.app/Contents/MacOS/rterm-vpn' -print -quit)
+          test -n "$vpn"
+          "$vpn" --version
           client=$(find "$stage/expanded" -type f -path '*/Applications/RTerm.app/Contents/MacOS/tunnel-client' -print -quit)
           test -n "$client"
           "$client" --version
@@ -182,12 +191,14 @@ jobs:
           path: target/tunnel-release
       - run: cargo build --release --locked --bins
       - run: target/release/rterm-agent --version
+      - run: cargo build --release --locked --manifest-path rterm-vpn/Cargo.toml
+      - run: rterm-vpn/target/release/rterm-vpn --version
       - shell: bash
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then exit 1; fi
           sh packaging/linux/package.sh target/release "$version" dist
-      - name: Verify Linux package tunnel payloads
+      - name: Verify Linux package helper payloads
         shell: bash
         run: |
           stage=$(mktemp -d)
@@ -195,6 +206,8 @@ jobs:
           mkdir -p "$stage/deb" "$stage/portable"
           dpkg-deb -x dist/RTerm-*-linux-amd64.deb "$stage/deb"
           tar -xzf dist/RTerm-*-linux-amd64.tar.gz -C "$stage/portable"
+          "$stage/deb/usr/lib/rterm/rterm-vpn" --version
+          "$stage/portable/rterm-vpn" --version
           "$stage/deb/usr/lib/rterm/tunnel-client" --version
           "$stage/portable/tunnel-client" --version
           for notice in tunnel-client-LICENSE tunnel-client-NOTICE tunnel-client-THIRD-PARTY-LICENSES.txt tunnel-client.spdx.json; do

@@ -17,7 +17,7 @@ printf '<!doctype html><title>Fixture notices</title>\n' > "$archive/licenses/TH
 for notice in RTerm-LICENSE tunnel-client-LICENSE tunnel-client-NOTICE tunnel-client-THIRD-PARTY-LICENSES.txt tunnel-client.spdx.json; do
     printf 'Fixture notice\n' > "$archive/licenses/$notice"
 done
-for name in rterm rterm-agent tunnel-client; do
+for name in rterm rterm-agent rterm-vpn tunnel-client; do
     cat > "$archive/$name" <<'STUB'
 #!/bin/sh
 printf "launched\n" > "$0.launched"
@@ -47,7 +47,8 @@ check_install() {
     executable=$prefix/bin/rterm
     launcher=$data/applications/rterm.desktop
     marker=$executable.launched
-    [[ -x $executable && -x $prefix/bin/rterm-agent && -x $prefix/lib/rterm/tunnel-client ]]
+    [[ -x $executable && -x $prefix/bin/rterm-agent && -x $prefix/lib/rterm/rterm-vpn && -x $prefix/lib/rterm/tunnel-client ]]
+    cmp "$archive/rterm-vpn" "$prefix/lib/rterm/rterm-vpn"
     cmp "$archive/tunnel-client" "$prefix/lib/rterm/tunnel-client"
     for notice in "$archive/licenses/"*; do
         cmp "$notice" "$prefix/share/doc/rterm/${notice##*/}"

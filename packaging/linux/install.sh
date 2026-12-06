@@ -33,6 +33,9 @@ mkdir -p "$prefix/bin" "$prefix/lib/rterm" "$prefix/share/applications"
 install -m 755 -T "$here/rterm" "$prefix/bin/rterm"
 install -m 755 -T "$here/rterm-agent" "$prefix/bin/rterm-agent"
 install -m 755 -T "$here/tunnel-client" "$prefix/lib/rterm/tunnel-client"
+if [ -f "$here/rterm-vpn" ]; then
+    install -m 755 -T "$here/rterm-vpn" "$prefix/lib/rterm/rterm-vpn"
+fi
 # Escape Exec's quoted argument and then the desktop-entry string value.
 exec_path=$(printf '%s' "$prefix/bin/rterm" | sed 's/%/%%/g; s/["`$\\]/\\&/g; s/\\/\\\\/g')
 exec_line="Exec=\"$exec_path\""
@@ -75,7 +78,7 @@ data_identity=$(stat -Lc '%d:%i' -- "$data_home/applications")
 if [ "$prefix_identity" != "$data_identity" ]; then
     install -m 644 -T "$stage/rterm.desktop" "$data_home/applications/rterm.desktop"
 fi
-echo "Installed RTerm and rterm-agent in $prefix/bin; OpenAI tunnel-client in $prefix/lib/rterm."
+echo "Installed RTerm and rterm-agent in $prefix/bin; bundled helpers in $prefix/lib/rterm."
 if ! command -v fc-match >/dev/null 2>&1; then
     echo "Install Fontconfig and Noto Sans CJK for automatic Chinese, Japanese and Korean font discovery."
 fi
